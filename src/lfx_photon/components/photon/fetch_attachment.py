@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import mimetypes
+import os
 import tempfile
 from pathlib import Path
 
@@ -55,10 +57,21 @@ def _permitted_fallback_root(folder: str | None) -> Path | None:
 
 def _write_fallback_file(parent_root: Path | None, file_name: str, data: bytes) -> str:
     if parent_root is not None:
-        parent_root.mkdir(parents=True, exist_ok=True)
-        target_dir = Path(tempfile.mkdtemp(prefix="lfx-photon-", dir=str(parent_root)))
-    else:
-        target_dir = Path(tempfile.mkdtemp(prefix="lfx-photon-"))
+        target_dir = parent_root / "lfx-photon"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / file_name
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(target_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_path, target)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        return str(target)
+    target_dir = Path(tempfile.mkdtemp(prefix="lfx-photon-"))
     target = target_dir / file_name
     target.write_bytes(data)
     return str(target)

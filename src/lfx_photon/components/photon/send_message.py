@@ -93,6 +93,7 @@ class PhotonSendMessageComponent(PhotonComponent):
         FileInput(
             name="images",
             display_name="Images",
+            file_types=["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "tiff"],
             input_types=["Message", "Data", "JSON"],
             is_list=True,
             required=False,

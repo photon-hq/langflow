@@ -281,6 +281,7 @@ async def call_project_operation_once(
     key: str | None = None,
     *,
     retry_key: str | None = None,
+    required_fields: Sequence[str] = (),
     **request: Any,
 ) -> dict[str, Any]:
     """Run a keyed write operation with Idempotency-Key and append local idempotencyKey."""
@@ -305,7 +306,18 @@ async def call_project_operation_once(
             idempotency_key=reported_retry_key,
         ) from None
     if not isinstance(result, dict):
-        raise ValueError(f"Unexpected Photon response type for {operation}: {type(result).__name__}.")
+        raise UnknownOutcomeError(
+            f"Unexpected Photon response type for {operation}: {type(result).__name__}. "
+            f"Photon may have handled this request; retry with idempotencyKey {reported_retry_key}.",
+            idempotency_key=reported_retry_key,
+        )
+    for field in required_fields:
+        if not result.get(field):
+            raise UnknownOutcomeError(
+                f"Photon {operation} response did not include {field}. "
+                f"Photon may have handled this request; retry with idempotencyKey {reported_retry_key}.",
+                idempotency_key=reported_retry_key,
+            )
     return {**result, "idempotencyKey": idempotency_key}
 
 
@@ -400,19 +412,21 @@ async def list_active_resource_ids(
         return await _scan(photon)
 
 
-async def list_project_agent_users(
+async def _scan_project_agent_users(
     api_key: str,
     project_id: str,
     *,
+    max_pages: int = MAX_USER_PAGES,
     client: AsyncPhoton | None = None,
-) -> list[dict[str, Any]]:
-    """Scan up to 5 pages (500 users) of listUsers and return owned active agent lines."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """Scan up to ``max_pages`` pages of listUsers and return (owned_active_agents, truncated)."""
 
-    async def _collect(photon: AsyncPhoton) -> list[dict[str, Any]]:
+    async def _collect(photon: AsyncPhoton) -> tuple[list[dict[str, Any]], bool]:
         raw_agents: list[dict[str, Any]] = []
         page_token: str | None = None
         seen_tokens: set[str] = set()
-        for _ in range(MAX_USER_PAGES):
+        truncated = False
+        for _ in range(max_pages):
             query: dict[str, Any] = {"pageSize": USER_PAGE_SIZE}
             if page_token:
                 query["pageToken"] = page_token
@@ -429,16 +443,29 @@ async def list_project_agent_users(
                 break
             seen_tokens.add(next_token)
             page_token = next_token
+        else:
+            truncated = True
 
         if not raw_agents:
-            return []
+            return [], truncated
         active_resource_ids = await list_active_resource_ids(api_key, project_id, client=photon)
-        return [user for user in raw_agents if is_owned_active_agent(user, active_resource_ids)]
+        return [user for user in raw_agents if is_owned_active_agent(user, active_resource_ids)], truncated
 
     if client is not None:
         return await _collect(client)
     async with new_photon_client(api_key) as photon:
         return await _collect(photon)
+
+
+async def list_project_agent_users(
+    api_key: str,
+    project_id: str,
+    *,
+    client: AsyncPhoton | None = None,
+) -> list[dict[str, Any]]:
+    """Scan up to 5 pages (500 users) of listUsers and return owned active agent lines."""
+    agents, _truncated = await _scan_project_agent_users(api_key, project_id, max_pages=MAX_USER_PAGES, client=client)
+    return agents
 
 
 async def list_account_projects(api_key: str) -> list[dict[str, Any]]:
@@ -515,27 +542,51 @@ async def resolve_from_agent(
             for agent in agents:
                 if agent.get("id") == extracted:
                     return agent
-        # Fast direct lookup by ID (1 RPC instead of scanning listUsers + listResources).
-        user = await call_project_operation(
-            api_key, project_id, "get_user", GetUserInput, client=client, path={"userId": extracted}
-        )
-        if not isinstance(user, dict):
-            raise ValueError(f"Could not resolve Photon sender {extracted}.")
-        return user
 
-    candidate_agents = (
-        list(agents) if agents is not None else await list_project_agent_users(api_key, project_id, client=client)
-    )
+        async def _direct_lookup(photon: AsyncPhoton) -> dict[str, Any]:
+            user = await call_project_operation(
+                api_key, project_id, "get_user", GetUserInput, client=photon, path={"userId": extracted}
+            )
+            if not isinstance(user, dict):
+                raise ValueError(f"Could not resolve Photon sender {extracted}.")
+            if user.get("kind") != "agent":
+                raise ValueError(f"User {extracted} is not a project agent line.")
+            details = user.get("details")
+            has_resource_id = isinstance(details, Mapping) and bool(details.get("resourceId"))
+            active_resource_ids = (
+                await list_active_resource_ids(api_key, project_id, client=photon) if has_resource_id else None
+            )
+            if not is_owned_active_agent(user, active_resource_ids):
+                raise ValueError(f"User {extracted} is not an active sending line owned by this project.")
+            return user
+
+        if client is not None:
+            return await _direct_lookup(client)
+        async with new_photon_client(api_key) as photon:
+            return await _direct_lookup(photon)
+
+    truncated = False
+    if agents is not None:
+        candidate_agents = list(agents)
+    else:
+        candidate_agents, truncated = await _scan_project_agent_users(
+            api_key, project_id, max_pages=MAX_PAGINATION_PAGES, client=client
+        )
     lowered = extracted.lower()
     matches = [agent for agent in candidate_agents if str(agent.get("handle") or "").strip().lower() == lowered]
-    if len(matches) == 1:
-        return matches[0]
     if len(matches) > 1:
         ids = ", ".join(f"{m.get('platform')}:{m.get('id')}" for m in matches)
         raise ValueError(
             f"Multiple active lines match handle {extracted!r} ({ids}). "
             "Select the exact line or paste its pho_usr_... ID."
         )
+    if truncated:
+        raise ValueError(
+            f"Project has more users than could be scanned to uniquely resolve handle {extracted!r}. "
+            "Select the line from the From dropdown or paste its pho_usr_... ID."
+        )
+    if len(matches) == 1:
+        return matches[0]
     raise ValueError(
         f"No active project line matched {extracted!r}. Refresh the From dropdown or paste a pho_usr_... ID."
     )
@@ -694,6 +745,7 @@ async def resolve_send_target(
         CreateOrGetSpaceInput,
         key=space_key,
         retry_key=idempotency_key,
+        required_fields=("id",),
         body={"platform": platform, "participantIds": participants},
     )
     return str(space["id"]), str(sender["id"]), platform
@@ -804,6 +856,7 @@ async def upload_file_attachment(
         UploadAttachmentInput,
         key=idempotency_key,
         retry_key=retry_key,
+        required_fields=("id",),
         body=upload,
     )
 
@@ -984,6 +1037,15 @@ class PhotonComponent(Component):
         field_name: str | None = None,
     ) -> dict[str, Any]:
         """Refresh Project, From, and Space comboboxes gracefully without blocking editing."""
+        if field_name == "api_key":
+            for dependent in ("project", "from_line", "space"):
+                if dependent in build_config:
+                    build_config[dependent]["options"] = []
+        elif field_name == "project":
+            for dependent in ("from_line", "space"):
+                if dependent in build_config:
+                    build_config[dependent]["options"] = []
+
         try:
             api_key = await self._resolve_build_config_api_key(build_config, field_value, field_name)
         except Exception:

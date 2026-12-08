@@ -33,6 +33,7 @@ from lfx_photon._base import (
     call_project_operation_once,
     is_owned_active_agent,
     list_project_agent_users,
+    resolve_from_agent,
     resolve_project_id,
     resolve_space_own_agent,
 )
@@ -917,15 +918,17 @@ async def test_send_attachment_regular_and_voice(monkeypatch: pytest.MonkeyPatch
     }
     assert send_call.dumped["body"]["telegram"] == {"sendAs": "file"}
 
-    # Voice message must omit caption and telegram.sendAs.
+    # Voice message must omit caption and telegram.sendAs and use a distinct idempotency key.
     state.calls.clear()
     audio = tmp_path / "note.ogg"
     audio.write_bytes(b"OggSfake")
     comp.file = str(audio)
     comp.send_as_voice = True
+    comp.idempotency_key = "voice-key-1"
     await comp.photon_send_attachment()
 
     voice_call = next(c for c in state.calls if c.operation == "send_message")
+    assert voice_call.dumped["headers"] == {"Idempotency-Key": "voice-key-1"}
     assert voice_call.dumped["body"]["content"] == {"type": "voice", "attachmentId": "pho_att_doc"}
     assert "telegram" not in voice_call.dumped["body"]
 
@@ -1012,6 +1015,11 @@ async def test_fetch_attachment_storage_and_temp_fallback(
         content_dicts = standalone_msg.get_file_content_dicts()
         assert len(content_dicts) == 1
         assert "hello" in str(content_dicts[0])
+        # Repeated standalone fetches reuse and atomically overwrite the same scoped path.
+        state.on("projects", "download_attachment", lambda _op, _p: b"updated")
+        second_data = await comp.fetch_attachment()
+        assert second_data.data["file_path"] == standalone_data.data["file_path"]
+        assert saved.read_bytes() == b"updated"
 
     # 3. Standalone lfx with flow_id (no storage service) saves inside config_dir/<flow_scope>.
     comp._vertex = cast(Any, SimpleNamespace(graph=SimpleNamespace(flow_id=flow_id, session_id="pho_spc_123")))
@@ -1126,3 +1134,100 @@ async def test_send_target_rejects_non_participant_from_and_reports_parent_retry
     with pytest.raises(UnknownOutcomeError, match="parent-att-key-1") as upload_exc:
         await att_comp.photon_send_attachment()
     assert upload_exc.value.idempotency_key == "parent-att-key-1"
+
+    # 5. Malformed 2xx JSON (null or missing id) on keyed writes also preserves the parent retry key.
+    state.on(
+        "projects", "upload_attachment", lambda _op, _p: (_ for _ in ()).throw(make_response_validation_error("{}"))
+    )
+    with pytest.raises(UnknownOutcomeError, match="parent-att-key-2") as missing_id_exc:
+        att_comp.idempotency_key = "parent-att-key-2"
+        await att_comp.photon_send_attachment()
+    assert missing_id_exc.value.idempotency_key == "parent-att-key-2"
+
+    state.on("projects", "send_message", lambda _op, _p: (_ for _ in ()).throw(make_response_validation_error("null")))
+    with pytest.raises(UnknownOutcomeError, match="null-body-key") as null_exc:
+        await call_project_operation_once(
+            "pho_sk_test",
+            "pho_prj_1",
+            "send_message",
+            SendMessageInput,
+            key="null-body-key",
+            body={
+                "spaceId": "pho_spc_b",
+                "senderId": "pho_usr_b",
+                "content": {"type": "text", "format": "plain", "text": "hi"},
+            },
+        )
+    assert null_exc.value.idempotency_key == "null-body-key"
+
+
+@pytest.mark.asyncio
+async def test_resolve_from_agent_validation_truncation_and_credential_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_active"}]})
+
+    # 1. Direct pho_usr_ lookup rejects non-agent users and foreign/inactive agents.
+    state.on(
+        "projects",
+        "get_user",
+        lambda _op, _p: {"id": "pho_usr_person", "kind": "person", "platform": "imessage", "handle": "+14155550199"},
+    )
+    with pytest.raises(ValueError, match="not a project agent line"):
+        await resolve_from_agent("pho_sk_test", "pho_prj_1", "pho_usr_person")
+
+    state.on(
+        "projects",
+        "get_user",
+        lambda _op, _p: {
+            "id": "pho_usr_inactive",
+            "kind": "agent",
+            "platform": "imessage",
+            "handle": "+14155550101",
+            "details": {"resourceId": "res_retired"},
+        },
+    )
+    with pytest.raises(ValueError, match="not an active sending line"):
+        await resolve_from_agent("pho_sk_test", "pho_prj_1", "pho_usr_inactive")
+
+    # 2. Truncated list_users scan refuses to treat a raw handle as uniquely matched.
+    monkeypatch.setattr("lfx_photon._base.MAX_PAGINATION_PAGES", 2)
+    page_counter = 0
+
+    def _paginated_users(_op: str, _p: Any) -> dict[str, Any]:
+        nonlocal page_counter
+        page_counter += 1
+        items = (
+            [
+                {
+                    "id": "pho_usr_a",
+                    "kind": "agent",
+                    "platform": "imessage",
+                    "handle": "+14155550101",
+                    "details": {"resourceId": "res_active"},
+                }
+            ]
+            if page_counter == 1
+            else []
+        )
+        return {"items": items, "nextPageToken": f"tok_{page_counter}"}
+
+    state.on("projects", "list_users", _paginated_users)
+    with pytest.raises(ValueError, match="paste its pho_usr_"):
+        await resolve_from_agent("pho_sk_test", "pho_prj_1", "+14155550101")
+
+    # 3. Changing api_key clears stale Project, From, and Space options before attempting refresh.
+    state.on("projects", "list_users", lambda _op, _p: (_ for _ in ()).throw(make_api_error(403, code="FORBIDDEN")))
+    state.on("projects", "list_spaces", lambda _op, _p: (_ for _ in ()).throw(make_api_error(403, code="FORBIDDEN")))
+    comp = PhotonSendMessageComponent()
+    build_config: dict[str, Any] = {
+        "api_key": {"value": "pho_sk_new"},
+        "project": {"value": "Old (pho_prj_old)", "options": ["Old (pho_prj_old)"]},
+        "from_line": {"value": "", "options": ["[imessage] +1 (pho_usr_old)"]},
+        "space": {"value": "", "options": ["[imessage] direct (pho_spc_old)"]},
+    }
+    updated = await comp.update_build_config(build_config, "pho_sk_new", "api_key")
+    assert updated["project"]["options"] == []
+    assert updated["from_line"]["options"] == []
+    assert updated["space"]["options"] == []
