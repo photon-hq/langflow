@@ -39,7 +39,6 @@ from lfx_photon._base import (
     call_project_operation,
     call_project_operation_once,
     extract_prefixed_id,
-    list_project_agent_users,
     order_space_participants,
     resolve_from_agent,
     resolve_space_own_agent,
@@ -239,40 +238,81 @@ class PhotonToolkitComponent(PhotonComponent):
         participant_ids: list[str],
         explicit_sender_id: str | None,
     ) -> dict[str, Any] | None:
-        if explicit_sender_id and explicit_sender_id.strip():
-            return await resolve_from_agent(api_key, project_id, explicit_sender_id)
-
-        agents = await list_project_agent_users(api_key, project_id)
-        on_platform = [a for a in agents if a.get("platform") == platform]
-
-        # If participant_ids already includes one of this project's active agents on this platform,
-        # keep it instead of injecting a second agent line.
         participant_set = {pid.strip() for pid in participant_ids if pid.strip()}
-        existing_agents = [a for a in on_platform if a.get("id") in participant_set]
-        if existing_agents:
-            dedicated_existing = [
+        async with _base.new_photon_client(api_key) as photon:
+            agents, truncated = await _base._scan_project_agent_users(
+                api_key, project_id, max_pages=_base.MAX_USER_PAGES, platform=platform, client=photon
+            )
+            on_platform = [a for a in agents if a.get("platform") == platform]
+
+            # Detect any owned active project agents already present in participant_ids.
+            existing_agents = [a for a in on_platform if a.get("id") in participant_set]
+            found_ids = {str(a.get("id")) for a in existing_agents}
+            if truncated and participant_set - found_ids:
+                active_resource_ids = await _base.list_active_resource_ids(api_key, project_id, client=photon)
+                for pid in participant_ids:
+                    clean_pid = pid.strip()
+                    if not clean_pid or clean_pid in found_ids:
+                        continue
+                    try:
+                        user = await call_project_operation(
+                            api_key, project_id, "get_user", GetUserInput, client=photon, path={"userId": clean_pid}
+                        )
+                    except PhotonAPIError:
+                        continue
+                    if (
+                        isinstance(user, dict)
+                        and user.get("platform") == platform
+                        and _base.is_owned_active_agent(user, active_resource_ids)
+                    ):
+                        existing_agents.append(user)
+                        found_ids.add(clean_pid)
+
+            if explicit_sender_id and explicit_sender_id.strip():
+                sender = await resolve_from_agent(
+                    api_key, project_id, explicit_sender_id, agents=None if truncated else agents, client=photon
+                )
+                sender_platform = str(sender.get("platform") or "")
+                if sender_platform and sender_platform != platform:
+                    raise ValueError(
+                        f"sender_id {sender.get('id')} is on platform {sender_platform!r}, not {platform!r}."
+                    )
+                conflicting = [str(a.get("id")) for a in existing_agents if a.get("id") != sender.get("id")]
+                if conflicting:
+                    raise ValueError(
+                        f"sender_id {sender.get('id')} conflicts with agent line(s) already in participant_ids "
+                        f"({', '.join(conflicting)}). Omit sender_id or include only one sending line."
+                    )
+                return sender
+
+            if existing_agents:
+                dedicated_existing = [
+                    a
+                    for a in existing_agents
+                    if isinstance(a.get("details"), Mapping) and a["details"].get("type") == "dedicated"
+                ]
+                return dedicated_existing[0] if dedicated_existing else existing_agents[0]
+
+            default_from = unwrap_secret(getattr(self, "from_line", ""))
+            if default_from:
+                try:
+                    agent = await resolve_from_agent(
+                        api_key, project_id, default_from, agents=None if truncated else agents, client=photon
+                    )
+                except ValueError:
+                    agent = None
+                if agent is not None and agent.get("platform") == platform:
+                    return agent
+            if len(on_platform) == 1:
+                return on_platform[0]
+            dedicated = [
                 a
-                for a in existing_agents
+                for a in on_platform
                 if isinstance(a.get("details"), Mapping) and a["details"].get("type") == "dedicated"
             ]
-            return dedicated_existing[0] if dedicated_existing else existing_agents[0]
-
-        default_from = unwrap_secret(getattr(self, "from_line", ""))
-        if default_from:
-            try:
-                agent = await resolve_from_agent(api_key, project_id, default_from, agents=agents)
-            except ValueError:
-                agent = None
-            if agent is not None and agent.get("platform") == platform:
-                return agent
-        if len(on_platform) == 1:
-            return on_platform[0]
-        dedicated = [
-            a for a in on_platform if isinstance(a.get("details"), Mapping) and a["details"].get("type") == "dedicated"
-        ]
-        if len(dedicated) == 1:
-            return dedicated[0]
-        return on_platform[0] if on_platform else None
+            if len(dedicated) == 1:
+                return dedicated[0]
+            return on_platform[0] if on_platform else None
 
     async def _get_tools(self) -> list[Tool]:
         """Build StructuredTool wrappers with zero network I/O and deferred credential validation."""
@@ -333,6 +373,7 @@ class PhotonToolkitComponent(PhotonComponent):
             email_bcc: str | None = None,
             email_reply_to: str | None = None,
             telegram_rich_message: bool | None = None,
+            idempotency_key: str | None = None,
         ) -> str:
             async def _call() -> dict[str, Any]:
                 if not text or not text.strip():
@@ -359,7 +400,7 @@ class PhotonToolkitComponent(PhotonComponent):
                 if telegram_rich_message is not None:
                     body["telegram"] = {"richMessage": telegram_rich_message}
                 return await call_project_operation_once(
-                    api_key, project_id, "send_message", SendMessageInput, body=body
+                    api_key, project_id, "send_message", SendMessageInput, key=idempotency_key, body=body
                 )
 
             return await self._run_tool(_call)
@@ -536,7 +577,12 @@ class PhotonToolkitComponent(PhotonComponent):
         )
 
     def _tool_create_or_get_space(self) -> StructuredTool:
-        async def _impl(platform: str, participant_ids: list[str], sender_id: str | None = None) -> str:
+        async def _impl(
+            platform: str,
+            participant_ids: list[str],
+            sender_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> str:
             async def _call() -> dict[str, Any]:
                 if platform == "telegram":
                     raise ValueError(
@@ -555,6 +601,7 @@ class PhotonToolkitComponent(PhotonComponent):
                     project_id,
                     "create_or_get_space",
                     CreateOrGetSpaceInput,
+                    key=idempotency_key,
                     body={"platform": platform, "participantIds": ordered},
                 )
 
@@ -907,6 +954,7 @@ class PhotonToolkitComponent(PhotonComponent):
             text: str,
             format: str = "plain",
             sender_id: str | None = None,
+            idempotency_key: str | None = None,
         ) -> str:
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
@@ -922,7 +970,7 @@ class PhotonToolkitComponent(PhotonComponent):
                     },
                 }
                 return await call_project_operation_once(
-                    api_key, project_id, "send_message", SendMessageInput, body=body
+                    api_key, project_id, "send_message", SendMessageInput, key=idempotency_key, body=body
                 )
 
             return await self._run_tool(_call)
@@ -942,6 +990,7 @@ class PhotonToolkitComponent(PhotonComponent):
             scope: str | None = None,
             reason: str | None = None,
             sender_id: str | None = None,
+            idempotency_key: str | None = None,
         ) -> str:
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
@@ -959,7 +1008,7 @@ class PhotonToolkitComponent(PhotonComponent):
                     "content": content,
                 }
                 return await call_project_operation_once(
-                    api_key, project_id, "send_message", SendMessageInput, body=body
+                    api_key, project_id, "send_message", SendMessageInput, key=idempotency_key, body=body
                 )
 
             return await self._run_tool(_call)
@@ -973,7 +1022,7 @@ class PhotonToolkitComponent(PhotonComponent):
         )
 
     def _tool_mark_message_read(self) -> StructuredTool:
-        async def _impl(message_id: str) -> str:
+        async def _impl(message_id: str, idempotency_key: str | None = None) -> str:
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
                 return await call_project_operation_once(
@@ -981,6 +1030,7 @@ class PhotonToolkitComponent(PhotonComponent):
                     project_id,
                     "mark_message_read",
                     MarkMessageReadInput,
+                    key=idempotency_key,
                     path={"messageId": message_id},
                 )
 
@@ -1054,6 +1104,7 @@ class PhotonToolkitComponent(PhotonComponent):
             preset: str | None = None,
             clear: bool = False,
             sender_id: str | None = None,
+            idempotency_key: str | None = None,
         ) -> str:
             async def _call() -> dict[str, Any]:
                 if clear and preset and preset != "none":
@@ -1076,7 +1127,7 @@ class PhotonToolkitComponent(PhotonComponent):
                     "content": {"type": "space.background.update", "background": background},
                 }
                 return await call_project_operation_once(
-                    api_key, project_id, "send_message", SendMessageInput, body=body
+                    api_key, project_id, "send_message", SendMessageInput, key=idempotency_key, body=body
                 )
 
             return await self._run_tool(_call)

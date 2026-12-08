@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 PlatformLiteral = Literal["imessage", "sms", "whatsapp", "whatsapp_business", "email", "telegram"]
+CreatablePlatformLiteral = Literal["imessage", "sms", "whatsapp", "whatsapp_business", "email"]
 TextFormatLiteral = Literal["plain", "markdown", "html"]
 DirectionLiteral = Literal["received", "sent"]
 SortOrderLiteral = Literal["asc", "desc"]
@@ -148,6 +149,13 @@ class SendMessageArgs(BaseModel):
     telegram_rich_message: bool | None = Field(
         default=None, description="Optional Telegram richMessage toggle (Telegram pure text only)."
     )
+    idempotency_key: str | None = Field(
+        default=None,
+        description=(
+            "Optional idempotencyKey returned by an earlier ambiguous send failure. "
+            "Reuse it only when retrying that exact same message."
+        ),
+    )
 
 
 class ListMessagesArgs(BaseModel):
@@ -211,7 +219,7 @@ class ListSpacesArgs(BaseModel):
 
 
 class CreateOrGetUserArgs(BaseModel):
-    platform: PlatformLiteral = Field(
+    platform: CreatablePlatformLiteral = Field(
         description=(
             "Platform for the contact (imessage, sms, whatsapp, whatsapp_business, email; Telegram unsupported)."
         )
@@ -220,13 +228,22 @@ class CreateOrGetUserArgs(BaseModel):
 
 
 class CreateOrGetSpaceArgs(BaseModel):
-    platform: PlatformLiteral = Field(description="Conversation platform matching all participants.")
+    platform: CreatablePlatformLiteral = Field(
+        description="Conversation platform matching all participants (Telegram unsupported)."
+    )
     participant_ids: list[str] = Field(
         min_length=1,
         description="Participant user IDs (pho_usr_...). The project's own line is added automatically if omitted.",
     )
     sender_id: str | None = Field(
         default=None, description="Optional sending agent user ID (pho_usr_...) to include in the space."
+    )
+    idempotency_key: str | None = Field(
+        default=None,
+        description=(
+            "Optional idempotencyKey returned by an earlier ambiguous create_or_get_space failure. "
+            "Reuse it only when retrying that exact same space creation."
+        ),
     )
 
 
@@ -279,18 +296,42 @@ class GetAttachmentArgs(BaseModel):
 
 
 class CountMessagesArgs(BaseModel):
-    space_id: str | None = Field(default=None, description="Optional Space ID (pho_spc_...).")
-    perspective_user_id: str | None = Field(default=None, description="Optional perspective user ID (pho_usr_...).")
-    resource_id: str | None = Field(default=None, description="Optional platform resource ID.")
-    platform: PlatformLiteral | None = Field(default=None, description="Optional platform filter.")
+    space_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional Space ID (pho_spc_...). Without resource_id, uses user-perspective mode "
+            "(cannot combine with platform or time bounds)."
+        ),
+    )
+    perspective_user_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional perspective user ID (pho_usr_...). Cannot combine with resource_id, platform, or time bounds."
+        ),
+    )
+    resource_id: str | None = Field(
+        default=None,
+        description="Optional platform resource ID. Required when combining space_id with platform or time bounds.",
+    )
+    platform: PlatformLiteral | None = Field(
+        default=None, description="Optional platform filter (not allowed in user-perspective mode)."
+    )
     direction: DirectionLiteral | None = Field(default=None, description="Filter by received or sent.")
     exclude_content_types: str | None = Field(
         default=None, description="Comma-separated content types to exclude (requires resource_id)."
     )
-    created_since: str | None = Field(default=None, description="ISO 8601 lower bound on creation time.")
-    created_before: str | None = Field(default=None, description="ISO 8601 upper bound on creation time.")
-    updated_since: str | None = Field(default=None, description="ISO 8601 lower bound on update time.")
-    updated_before: str | None = Field(default=None, description="ISO 8601 upper bound on update time.")
+    created_since: str | None = Field(
+        default=None, description="ISO 8601 lower bound on creation time (not allowed in user-perspective mode)."
+    )
+    created_before: str | None = Field(
+        default=None, description="ISO 8601 upper bound on creation time (not allowed in user-perspective mode)."
+    )
+    updated_since: str | None = Field(
+        default=None, description="ISO 8601 lower bound on update time (not allowed in user-perspective mode)."
+    )
+    updated_before: str | None = Field(
+        default=None, description="ISO 8601 upper bound on update time (not allowed in user-perspective mode)."
+    )
     interval: Literal["day"] | None = Field(default=None, description="Set to 'day' for daily counts.")
     time_zone: str | None = Field(
         default=None, description="IANA time zone for daily buckets (e.g. America/Los_Angeles)."
@@ -335,6 +376,10 @@ class EditMessageArgs(BaseModel):
     text: str = Field(description="Replacement text.")
     format: TextFormatLiteral = Field(default="plain", description="Text format: plain, markdown, or html.")
     sender_id: str | None = Field(default=None, description="Optional sending agent user ID (pho_usr_...).")
+    idempotency_key: str | None = Field(
+        default=None,
+        description="Optional idempotencyKey from an earlier ambiguous edit_message failure to reuse on retry.",
+    )
 
 
 class DeleteMessageArgs(BaseModel):
@@ -343,10 +388,18 @@ class DeleteMessageArgs(BaseModel):
     scope: str | None = Field(default=None, description="Optional delete scope supported by the channel.")
     reason: str | None = Field(default=None, description="Optional delete reason.")
     sender_id: str | None = Field(default=None, description="Optional sending agent user ID (pho_usr_...).")
+    idempotency_key: str | None = Field(
+        default=None,
+        description="Optional idempotencyKey from an earlier ambiguous delete_message failure to reuse on retry.",
+    )
 
 
 class MarkMessageReadArgs(BaseModel):
     message_id: str = Field(description="Inbound message ID (pho_msg_...) to mark as read.")
+    idempotency_key: str | None = Field(
+        default=None,
+        description="Optional idempotencyKey from an earlier ambiguous mark_message_read failure to reuse on retry.",
+    )
 
 
 class SetSpaceTypingArgs(BaseModel):
@@ -368,3 +421,7 @@ class SetChatBackgroundArgs(BaseModel):
     )
     clear: bool = Field(default=False, description="Set True to clear the chat background.")
     sender_id: str | None = Field(default=None, description="Optional sending agent user ID (pho_usr_...).")
+    idempotency_key: str | None = Field(
+        default=None,
+        description="Optional idempotencyKey from an earlier ambiguous set_chat_background failure to reuse on retry.",
+    )

@@ -216,7 +216,9 @@ def filter_control_messages(page: Mapping[str, Any]) -> dict[str, Any]:
     for item in raw_items:
         if isinstance(item, Mapping):
             content = item.get("content")
-            if isinstance(content, Mapping) and content.get("type") in CONTROL_CONTENT_TYPES:
-                continue
+            if isinstance(content, Mapping):
+                content_type = content.get("type")
+                if isinstance(content_type, str) and content_type in CONTROL_CONTENT_TYPES:
+                    continue
         filtered.append(item)
     return {**page, "items": filtered}

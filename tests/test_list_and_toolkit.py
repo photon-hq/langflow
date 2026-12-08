@@ -428,6 +428,68 @@ async def test_toolkit_create_or_get_space_does_not_inject_second_agent_on_same_
     )
     assert out_auto["participantIds"] == ["pho_usr_wa_1", "pho_usr_customer"]
 
+    # Explicit sender_id conflicting with an agent already in participant_ids is rejected.
+    conflict = json.loads(
+        await tools["create_or_get_space"].ainvoke(
+            {
+                "platform": "whatsapp",
+                "participant_ids": ["pho_usr_wa_2", "pho_usr_customer"],
+                "sender_id": "pho_usr_wa_1",
+            }
+        )
+    )
+    assert "conflicts with agent" in conflict["error"]
+
+    # Explicit sender_id matching the included agent succeeds cleanly.
+    matched = json.loads(
+        await tools["create_or_get_space"].ainvoke(
+            {
+                "platform": "whatsapp",
+                "participant_ids": ["pho_usr_wa_2", "pho_usr_customer"],
+                "sender_id": "pho_usr_wa_2",
+            }
+        )
+    )
+    assert matched["participantIds"] == ["pho_usr_wa_2", "pho_usr_customer"]
+
+    # Truncated list_users scan still inspects supplied participant_ids via get_user so agent B is preserved.
+    monkeypatch.setattr("lfx_photon._base.MAX_USER_PAGES", 1)
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_wa_1",
+                    "kind": "agent",
+                    "platform": "whatsapp",
+                    "handle": "+14155550101",
+                    "details": {"resourceId": "res_wa_1"},
+                }
+            ],
+            "nextPageToken": "tok_more",
+        },
+    )
+
+    def _get_user_trunc(_op: str, p: Any) -> dict[str, Any]:
+        if p.path.user_id == "pho_usr_wa_2":
+            return {
+                "id": "pho_usr_wa_2",
+                "kind": "agent",
+                "platform": "whatsapp",
+                "handle": "+14155550102",
+                "details": {"resourceId": "res_wa_2"},
+            }
+        return {"id": p.path.user_id, "kind": "person", "platform": "whatsapp", "handle": "+14155550199"}
+
+    state.on("projects", "get_user", _get_user_trunc)
+    out_trunc = json.loads(
+        await tools["create_or_get_space"].ainvoke(
+            {"platform": "whatsapp", "participant_ids": ["pho_usr_wa_2", "pho_usr_customer"]}
+        )
+    )
+    assert out_trunc["participantIds"] == ["pho_usr_wa_2", "pho_usr_customer"]
+
 
 @pytest.mark.asyncio
 async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -472,7 +534,11 @@ async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch:
     state.on("projects", "send_message", lambda _op, _p: {"id": "pho_msg_w1", "status": "dispatched"})
     state.on("projects", "create_or_get_user", lambda _op, _p: {"id": "pho_usr_p1", "platform": "imessage"})
     state.on("projects", "create_or_get_space", lambda _op, _p: {"id": "pho_spc_new", "platform": "imessage"})
-    state.on("projects", "mark_message_read", lambda _op, _p: {"ok": True})
+    state.on(
+        "projects",
+        "mark_message_read",
+        lambda _op, _p: {"id": "pho_msg_read_1", "content": {"type": "message.read"}},
+    )
     state.on("projects", "set_space_typing", lambda _op, _p: {"ok": True})
     state.on("projects", "share_space_profile", lambda _op, _p: {"ok": True})
     state.on("projects", "get_attachment", lambda _op, _p: {"id": "pho_att_1", "filename": "a.png", "sizeBytes": 10})
@@ -483,31 +549,76 @@ async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch:
     comp.from_line = "[imessage] +14155550100 (pho_usr_im)"
     tools = _tool_map(await comp._get_tools())
 
-    # Keyed writes MUST send Idempotency-Key.
-    await tools["send_message"].ainvoke({"space_id": "pho_spc_1", "text": "hello"})
-    assert "Idempotency-Key" in state.calls[-1].dumped["headers"]
+    # Keyed writes MUST send Idempotency-Key and forward explicit retry keys.
+    send_res = json.loads(
+        await tools["send_message"].ainvoke(
+            {"space_id": "pho_spc_1", "text": "hello", "idempotency_key": "retry-send-1"}
+        )
+    )
+    assert send_res["id"] == "pho_msg_w1"
+    assert state.calls[-1].operation == "send_message"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-send-1"}
 
-    await tools["create_or_get_space"].ainvoke({"platform": "imessage", "participant_ids": ["pho_usr_p1"]})
-    assert "Idempotency-Key" in state.calls[-1].dumped["headers"]
+    space_res = json.loads(
+        await tools["create_or_get_space"].ainvoke(
+            {"platform": "imessage", "participant_ids": ["pho_usr_p1"], "idempotency_key": "retry-space-1"}
+        )
+    )
+    assert space_res["id"] == "pho_spc_new"
+    assert state.calls[-1].operation == "create_or_get_space"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-space-1"}
     assert state.calls[-1].dumped["body"]["participantIds"] == ["pho_usr_im", "pho_usr_p1"]
 
-    await tools["edit_message"].ainvoke({"space_id": "pho_spc_1", "parent_message_id": "pho_msg_1", "text": "edited"})
-    assert "Idempotency-Key" in state.calls[-1].dumped["headers"]
+    edit_res = json.loads(
+        await tools["edit_message"].ainvoke(
+            {
+                "space_id": "pho_spc_1",
+                "parent_message_id": "pho_msg_1",
+                "text": "edited",
+                "idempotency_key": "retry-edit-1",
+            }
+        )
+    )
+    assert edit_res["id"] == "pho_msg_w1"
+    assert state.calls[-1].operation == "send_message"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-edit-1"}
     assert state.calls[-1].dumped["body"]["content"]["type"] == "message.update"
 
-    await tools["delete_message"].ainvoke(
-        {"space_id": "pho_spc_1", "parent_message_id": "pho_msg_1", "scope": "everyone"}
+    del_res = json.loads(
+        await tools["delete_message"].ainvoke(
+            {
+                "space_id": "pho_spc_1",
+                "parent_message_id": "pho_msg_1",
+                "scope": "everyone",
+                "idempotency_key": "retry-del-1",
+            }
+        )
     )
-    assert "Idempotency-Key" in state.calls[-1].dumped["headers"]
+    assert del_res["id"] == "pho_msg_w1"
+    assert state.calls[-1].operation == "send_message"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-del-1"}
     assert state.calls[-1].dumped["body"]["content"]["type"] == "message.delete"
 
-    await tools["mark_message_read"].ainvoke({"message_id": "pho_msg_1"})
-    assert "Idempotency-Key" in state.calls[-1].dumped["headers"]
+    before_read = len(state.calls)
+    read_res = json.loads(
+        await tools["mark_message_read"].ainvoke({"message_id": "pho_msg_1", "idempotency_key": "retry-read-1"})
+    )
+    assert "error" not in read_res
+    assert read_res["id"] == "pho_msg_read_1"
+    assert len(state.calls) == before_read + 1
+    assert state.calls[-1].operation == "mark_message_read"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-read-1"}
 
     # set_chat_background accepts preset or clear/none only, with Idempotency-Key.
     assert len(SPACE_BACKGROUND_PRESETS) == 24
-    await tools["set_chat_background"].ainvoke({"space_id": "pho_spc_1", "preset": "skyDusk"})
-    assert "Idempotency-Key" in state.calls[-1].dumped["headers"]
+    bg_res = json.loads(
+        await tools["set_chat_background"].ainvoke(
+            {"space_id": "pho_spc_1", "preset": "skyDusk", "idempotency_key": "retry-bg-1"}
+        )
+    )
+    assert bg_res["id"] == "pho_msg_w1"
+    assert state.calls[-1].operation == "send_message"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-bg-1"}
     assert state.calls[-1].dumped["body"]["content"] == {
         "type": "space.background.update",
         "background": {"type": "preset", "preset": "skyDusk"},
@@ -518,15 +629,35 @@ async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch:
         "background": {"type": "none"},
     }
 
-    # Non-keyed writes MUST omit Idempotency-Key.
-    await tools["create_or_get_user"].ainvoke({"platform": "imessage", "handle": "+14155550199"})
+    # Non-keyed writes MUST omit Idempotency-Key and record their own request.
+    before_user = len(state.calls)
+    user_res = json.loads(await tools["create_or_get_user"].ainvoke({"platform": "imessage", "handle": "+14155550199"}))
+    assert "error" not in user_res
+    assert len(state.calls) == before_user + 1
+    assert state.calls[-1].operation == "create_or_get_user"
     assert not state.calls[-1].dumped.get("headers")
 
-    await tools["set_space_typing"].ainvoke({"space_id": "pho_spc_1", "typing": True})
+    before_typing = len(state.calls)
+    typing_res = json.loads(await tools["set_space_typing"].ainvoke({"space_id": "pho_spc_1", "typing": True}))
+    assert "error" not in typing_res
+    assert len(state.calls) > before_typing
+    assert state.calls[-1].operation == "set_space_typing"
     assert not state.calls[-1].dumped.get("headers")
 
-    await tools["share_contact_profile"].ainvoke({"space_id": "pho_spc_1"})
+    before_share = len(state.calls)
+    share_res = json.loads(await tools["share_contact_profile"].ainvoke({"space_id": "pho_spc_1"}))
+    assert "error" not in share_res
+    assert len(state.calls) > before_share
+    assert state.calls[-1].operation == "share_space_profile"
     assert not state.calls[-1].dumped.get("headers")
+
+    # Creation schemas do not advertise Telegram as a creatable platform.
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        await tools["create_or_get_user"].ainvoke({"platform": "telegram", "handle": "some_user"})
+    with pytest.raises(ValidationError):
+        await tools["create_or_get_space"].ainvoke({"platform": "telegram", "participant_ids": ["pho_usr_p1"]})
 
     # get_attachment only returns metadata, never downloads.
     att_res = json.loads(await tools["get_attachment"].ainvoke({"attachment_id": "pho_att_1"}))
@@ -562,7 +693,17 @@ async def test_toolkit_remaining_read_and_count_tools(monkeypatch: pytest.Monkey
     state.on("projects", "get_user", lambda _op, _p: {"id": "pho_usr_1", "handle": "+14155550199"})
     state.on("projects", "list_attachments", lambda _op, _p: {"items": [{"id": "pho_att_1"}]})
     state.on(
-        "projects", "count_messages", lambda _op, _p: {"total": 12, "buckets": [{"date": "2026-12-08", "count": 12}]}
+        "projects",
+        "count_messages",
+        lambda _op, _p: {
+            "count": 12,
+            "groups": [{"status": "delivered", "count": 12}],
+            "buckets": [
+                {"date": "2026-12-08", "count": 12, "groups": [{"status": "delivered", "count": 12}]},
+            ],
+            "interval": "day",
+            "timeZone": "America/Los_Angeles",
+        },
     )
     state.on("projects", "count_spaces", lambda _op, _p: {"count": 4})
     state.on("projects", "count_users", lambda _op, _p: {"count": 9})
@@ -579,6 +720,26 @@ async def test_toolkit_remaining_read_and_count_tools(monkeypatch: pytest.Monkey
     assert json.loads(await tools["list_attachments"].ainvoke({"page_size": 10}))["items"] == [{"id": "pho_att_1"}]
 
     cm = json.loads(await tools["count_messages"].ainvoke({"interval": "day", "time_zone": "America/Los_Angeles"}))
-    assert cm["total"] == 12
+    assert cm["count"] == 12
+    assert cm["interval"] == "day"
+    assert cm["timeZone"] == "America/Los_Angeles"
+    assert cm["buckets"][0]["date"] == "2026-12-08"
+    assert cm["groups"] == [{"status": "delivered", "count": 12}]
     assert json.loads(await tools["count_spaces"].ainvoke({"platform": "imessage"}))["count"] == 4
     assert json.loads(await tools["count_users"].ainvoke({"platform": "imessage"}))["count"] == 9
+
+    # filter_control_messages tolerates non-string content.type (e.g. dict/list) without raising TypeError.
+    from lfx_photon._queries import filter_control_messages
+
+    page = filter_control_messages(
+        {
+            "items": [
+                {"id": "m1", "content": {"type": ["unhashable"]}},
+                {"id": "m2", "content": {"type": "message.read"}},
+                {"id": "m3", "content": {"type": "text", "text": "ok"}},
+            ],
+            "nextPageToken": "tok_next",
+        }
+    )
+    assert [item["id"] for item in page["items"]] == ["m1", "m3"]
+    assert page["nextPageToken"] == "tok_next"
