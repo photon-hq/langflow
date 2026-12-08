@@ -534,6 +534,7 @@ async def resolve_from_agent(
     raw_from: Any,
     *,
     agents: Sequence[dict[str, Any]] | None = None,
+    platform: str | None = None,
     client: AsyncPhoton | None = None,
 ) -> dict[str, Any]:
     """Resolve a From field value (combobox label, pho_usr_..., or handle) to an agent user dict."""
@@ -570,10 +571,10 @@ async def resolve_from_agent(
 
     truncated = False
     if agents is not None:
-        candidate_agents = list(agents)
+        candidate_agents = [a for a in agents if not platform or a.get("platform") == platform]
     else:
         candidate_agents, truncated = await _scan_project_agent_users(
-            api_key, project_id, max_pages=MAX_PAGINATION_PAGES, client=client
+            api_key, project_id, max_pages=MAX_PAGINATION_PAGES, platform=platform, client=client
         )
     lowered = extracted.lower()
     matches = [agent for agent in candidate_agents if str(agent.get("handle") or "").strip().lower() == lowered]

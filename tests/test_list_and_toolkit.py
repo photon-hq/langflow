@@ -490,6 +490,62 @@ async def test_toolkit_create_or_get_space_does_not_inject_second_agent_on_same_
     )
     assert out_trunc["participantIds"] == ["pho_usr_wa_2", "pho_usr_customer"]
 
+    # Truncated platform scan keeps Default From handle resolution platform-scoped (no cross-platform collision).
+    def _list_users_by_platform(_op: str, p: Any) -> dict[str, Any]:
+        plat = getattr(p.query, "platform", None) if p.query is not None else None
+        tok = getattr(p.query, "page_token", None) if p.query is not None else None
+        if plat == "whatsapp":
+            if not tok:
+                return {
+                    "items": [
+                        {
+                            "id": "pho_usr_wa_1",
+                            "kind": "agent",
+                            "platform": "whatsapp",
+                            "handle": "+14155550101",
+                            "details": {"resourceId": "res_wa_1"},
+                        }
+                    ],
+                    "nextPageToken": "p2",
+                }
+            return {
+                "items": [
+                    {
+                        "id": "pho_usr_wa_2",
+                        "kind": "agent",
+                        "platform": "whatsapp",
+                        "handle": "+14155550102",
+                        "details": {"resourceId": "res_wa_2"},
+                    }
+                ]
+            }
+        # Unfiltered scan would return an SMS line with the same handle and collide.
+        return {
+            "items": [
+                {
+                    "id": "pho_usr_wa_2",
+                    "kind": "agent",
+                    "platform": "whatsapp",
+                    "handle": "+14155550102",
+                    "details": {"resourceId": "res_wa_2"},
+                },
+                {
+                    "id": "pho_usr_sms_2",
+                    "kind": "agent",
+                    "platform": "sms",
+                    "handle": "+14155550102",
+                    "details": {"resourceId": "res_wa_2"},
+                },
+            ]
+        }
+
+    state.on("projects", "list_users", _list_users_by_platform)
+    comp.from_line = "+14155550102"
+    out_scoped = json.loads(
+        await tools["create_or_get_space"].ainvoke({"platform": "whatsapp", "participant_ids": ["pho_usr_customer"]})
+    )
+    assert out_scoped["participantIds"] == ["pho_usr_wa_2", "pho_usr_customer"]
+
 
 @pytest.mark.asyncio
 async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch: pytest.MonkeyPatch) -> None:

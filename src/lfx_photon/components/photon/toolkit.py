@@ -270,7 +270,12 @@ class PhotonToolkitComponent(PhotonComponent):
 
             if explicit_sender_id and explicit_sender_id.strip():
                 sender = await resolve_from_agent(
-                    api_key, project_id, explicit_sender_id, agents=None if truncated else agents, client=photon
+                    api_key,
+                    project_id,
+                    explicit_sender_id,
+                    agents=None if truncated else agents,
+                    platform=platform,
+                    client=photon,
                 )
                 sender_platform = str(sender.get("platform") or "")
                 if sender_platform and sender_platform != platform:
@@ -297,7 +302,12 @@ class PhotonToolkitComponent(PhotonComponent):
             if default_from:
                 try:
                     agent = await resolve_from_agent(
-                        api_key, project_id, default_from, agents=None if truncated else agents, client=photon
+                        api_key,
+                        project_id,
+                        default_from,
+                        agents=None if truncated else agents,
+                        platform=platform,
+                        client=photon,
                     )
                 except ValueError:
                     agent = None
