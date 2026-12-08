@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -264,3 +265,23 @@ async def test_works_without_vertex_in_unit_mock(monkeypatch: pytest.MonkeyPatch
     comp.event = Data(data={"type": "other.event"})
     comp._vertex = None
     assert (await comp.photon_message_received()).data == {}
+
+
+@pytest.mark.asyncio
+async def test_accepts_webhook_payload_wrapped_in_message_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _FakeMemoryStore()
+    store.install(monkeypatch)
+    raw_event = _make_event(message_id="pho_msg_via_message", space_id="pho_spc_msg_wrap")
+
+    # 1. Message(text=<JSON>) — Message subclasses Data in lfx, so text JSON must be checked before Data fallback.
+    comp_text, graph_text = _make_component(Message(text=json.dumps(raw_event.data)))
+    msg_data = await comp_text.photon_message_received()
+    assert msg_data.data["id"] == "pho_msg_via_message"
+    assert graph_text.excluded == []
+    assert graph_text.session_id == "pho_spc_msg_wrap"
+
+    # 2. Message carrying the event in .data with empty .text also works.
+    comp_data, graph_data = _make_component(Message(text="", data=dict(raw_event.data)))
+    msg_data_2 = await comp_data.photon_message_received()
+    assert msg_data_2.data["id"] == "pho_msg_via_message"
+    assert graph_data.excluded == []

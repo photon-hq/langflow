@@ -37,6 +37,11 @@ CONTENT_TYPES: list[str] = [
 
 def _parse_event_dict(raw: Any) -> dict[str, Any] | None:
     """Extract the Photon webhook JSON dict from a Data, Message, dict, or JSON string."""
+    if isinstance(raw, Message):
+        if isinstance(raw.data, Mapping) and ("type" in raw.data or "payload" in raw.data):
+            raw = Data(data=dict(raw.data))
+        elif raw.text:
+            raw = raw.text
     if isinstance(raw, Data):
         if isinstance(raw.data, Mapping):
             data = dict(raw.data)
@@ -50,8 +55,6 @@ def _parse_event_dict(raw: Any) -> dict[str, Any] | None:
                 return data
         else:
             return None
-    if isinstance(raw, Message):
-        raw = raw.text
     if isinstance(raw, Mapping):
         return dict(raw)
     if isinstance(raw, str):
