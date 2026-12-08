@@ -10,10 +10,19 @@ from lfx.io import MessageTextInput, Output
 from lfx.schema.data import Data
 from lfx.schema.message import Message
 from lfx.services.deps import get_storage_service
-from lfx.utils.file_path_security import flow_storage_scope
 from photon_api.rpc_generated import DownloadAttachmentInput, GetAttachmentInput
 
 from lfx_photon._base import PhotonComponent, unwrap_secret
+
+
+def _flow_storage_folder(flow_id: str) -> str:
+    """Use lfx's typed flow_storage_scope on lfx>=1.13.3, falling back to raw flow_id on 1.13.0-1.13.2."""
+    try:
+        from lfx.utils.file_path_security import flow_storage_scope
+
+        return str(flow_storage_scope(flow_id))
+    except ImportError:
+        return flow_id.strip()
 
 
 class PhotonFetchAttachmentComponent(PhotonComponent):
@@ -89,6 +98,6 @@ class PhotonFetchAttachmentComponent(PhotonComponent):
             target = Path(tempfile.mkdtemp(prefix="lfx-photon-")) / file_name
             target.write_bytes(data)
             return str(target)
-        folder = flow_storage_scope(str(flow_id))
+        folder = _flow_storage_folder(str(flow_id))
         await save_file(flow_id=folder, file_name=file_name, data=data)
         return f"{folder}/{file_name}"
