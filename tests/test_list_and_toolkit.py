@@ -799,3 +799,22 @@ async def test_toolkit_remaining_read_and_count_tools(monkeypatch: pytest.Monkey
     )
     assert [item["id"] for item in page["items"]] == ["m1", "m3"]
     assert page["nextPageToken"] == "tok_next"
+
+
+def test_tool_mode_dropdown_options_never_contain_empty_strings() -> None:
+    """Gemini and strict tool-calling models reject empty strings in JSON Schema enums."""
+    from lfx_photon.components.photon.list_messages import PhotonListMessagesComponent
+    from lfx_photon.components.photon.list_spaces import PhotonListSpacesComponent
+    from lfx_photon.components.photon.send_attachment import PhotonSendAttachmentComponent
+    from lfx_photon.components.photon.send_message import PhotonSendMessageComponent
+
+    for comp_cls in (
+        PhotonSendMessageComponent,
+        PhotonSendAttachmentComponent,
+        PhotonListMessagesComponent,
+        PhotonListSpacesComponent,
+    ):
+        for inp in comp_cls.inputs:
+            if getattr(inp, "tool_mode", False):
+                options = getattr(inp, "options", None) or []
+                assert "" not in options, f"{comp_cls.__name__}.{inp.name} has empty string in tool_mode options"

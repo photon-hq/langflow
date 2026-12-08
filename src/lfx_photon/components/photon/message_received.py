@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from lfx.custom.custom_component.component import Component
+from lfx.custom import Component
 from lfx.io import BoolInput, HandleInput, MessageTextInput, MultiselectInput, Output
 from lfx.schema.data import Data
 from lfx.schema.message import Message

@@ -24,7 +24,7 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="platform",
             display_name="Platform",
-            options=["", *PLATFORMS],
+            options=[*PLATFORMS],
             value="",
             combobox=True,
             required=False,
@@ -48,7 +48,7 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="message_direction",
             display_name="Message Direction",
-            options=["", "received", "sent"],
+            options=["received", "sent"],
             value="",
             combobox=True,
             advanced=True,
@@ -123,7 +123,7 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="order",
             display_name="Order",
-            options=["", "desc", "asc"],
+            options=["desc", "asc"],
             value="",
             combobox=True,
             advanced=True,
@@ -134,7 +134,7 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="order_by",
             display_name="Order By",
-            options=["", "updated_at", "created_at", "last_message_created_at"],
+            options=["updated_at", "created_at", "last_message_created_at"],
             value="",
             combobox=True,
             advanced=True,
