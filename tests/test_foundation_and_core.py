@@ -1,0 +1,887 @@
+"""Unit tests for ENG-6580: bundle foundation and core send/attachment components."""
+
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import pytest
+from lfx.extension import validate_extension
+from lfx.extension.loader._detection import collect_component_classes
+from lfx.schema.data import Data
+from lfx.schema.message import Message
+from lfx.services.variable.exceptions import VariableNotFoundError
+from lfx.services.variable.request_scope import (
+    activate_no_env_fallback,
+    activate_request_variables,
+    reset_no_env_fallback,
+    reset_request_variables,
+)
+from photon_api import UploadFile
+from photon_api.rpc_generated import CreateOrGetUserInput, GetMessageInput, SendMessageInput
+from pydantic import SecretStr
+
+from lfx_photon._base import (
+    PhotonAPIError,
+    UnknownOutcomeError,
+    api_base_url,
+    call_project_operation,
+    call_project_operation_once,
+    is_owned_active_agent,
+    list_project_agent_users,
+    resolve_project_id,
+)
+from lfx_photon.components.photon.fetch_attachment import PhotonFetchAttachmentComponent
+from lfx_photon.components.photon.send_attachment import PhotonSendAttachmentComponent
+from lfx_photon.components.photon.send_message import PhotonSendMessageComponent
+from tests.conftest import (
+    make_api_error,
+    make_response_validation_error,
+    make_transport_error,
+    patch_photon,
+)
+
+
+class _DummyStorage:
+    def __init__(self) -> None:
+        self.saved: list[tuple[str, str, bytes]] = []
+
+    async def save_file(self, *, flow_id: str, file_name: str, data: bytes) -> None:
+        self.saved.append((flow_id, file_name, data))
+
+
+# ---------------------------------------------------------------------------
+# Bundle discovery & Tool Mode boundaries
+# ---------------------------------------------------------------------------
+
+
+def test_extension_validation_and_registered_components() -> None:
+    package_root = Path(__file__).resolve().parents[1] / "src" / "lfx_photon"
+    report = validate_extension(package_root, execute_imports=False)
+    assert report.ok, [e.to_dict() for e in report.errors.errors]
+
+    bundle_dir = package_root / "components" / "photon"
+    discovered: list[str] = []
+    for py_file in sorted(bundle_dir.glob("*.py")):
+        if py_file.name == "__init__.py":
+            continue
+        mod = importlib.import_module(f"lfx_photon.components.photon.{py_file.stem}")
+        discovered.extend(cls.__name__ for cls in collect_component_classes(mod))
+
+    component_modules = [p for p in bundle_dir.glob("*.py") if p.name != "__init__.py"]
+    assert len(discovered) == len(component_modules)
+    assert {
+        "PhotonFetchAttachmentComponent",
+        "PhotonSendAttachmentComponent",
+        "PhotonSendMessageComponent",
+    } <= set(discovered)
+    assert all(name.startswith("Photon") and name.endswith("Component") for name in discovered)
+    assert "PhotonComponent" not in discovered
+
+
+@pytest.mark.asyncio
+async def test_tool_mode_configuration_boundaries() -> None:
+    send_msg = PhotonSendMessageComponent()
+    send_msg_tool_inputs = {inp.name for inp in send_msg.inputs if getattr(inp, "tool_mode", False)}
+    assert "images" not in send_msg_tool_inputs
+    assert "api_key" not in send_msg_tool_inputs
+    assert "project" not in send_msg_tool_inputs
+    assert {"space", "from_line", "to", "text", "text_format"} <= send_msg_tool_inputs
+    tools_send = await send_msg.to_toolkit()
+    assert len(tools_send) == 1
+    assert "images" not in tools_send[0].args
+    assert "text" in tools_send[0].args
+
+    send_att = PhotonSendAttachmentComponent()
+    send_att_tool_inputs = {inp.name for inp in send_att.inputs if getattr(inp, "tool_mode", False)}
+    assert "file" not in send_att_tool_inputs
+    assert "api_key" not in send_att_tool_inputs
+    assert "project" not in send_att_tool_inputs
+    assert "telegram_rich_message" not in {inp.name for inp in send_att.inputs}
+    tools_att = await send_att.to_toolkit()
+    assert len(tools_att) == 1
+    assert "file" not in tools_att[0].args
+
+    fetch_att = PhotonFetchAttachmentComponent()
+    assert not any(getattr(inp, "tool_mode", False) for inp in fetch_att.inputs)
+    assert not getattr(fetch_att, "add_tool_output", False)
+    assert not any(inp.name == "base_url" for inp in (*send_msg.inputs, *send_att.inputs, *fetch_att.inputs))
+
+
+# ---------------------------------------------------------------------------
+# PHOTON_API_URL & PHOTON_PROJECT_ID 3-layer fallback
+# ---------------------------------------------------------------------------
+
+
+def test_staging_url_override_via_env_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PHOTON_API_URL", raising=False)
+    assert api_base_url() == "https://api.photon.codes"
+    monkeypatch.setenv("PHOTON_API_URL", "https://api.staging.photon.codes/")
+    assert api_base_url() == "https://api.staging.photon.codes"
+
+
+@pytest.mark.asyncio
+async def test_project_id_fallback_db_secret_and_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    comp = PhotonSendMessageComponent()
+    comp.project = "My Project (pho_prj_explicit)"
+    assert await resolve_project_id(comp) == "pho_prj_explicit"
+
+    comp.project = ""
+
+    async def _fake_get_var(name: str, field: str, session: Any) -> Any:
+        assert name == "PHOTON_PROJECT_ID"
+        assert field == "project"
+        return SecretStr("pho_prj_from_db")
+
+    monkeypatch.setattr(comp, "get_variable", _fake_get_var)
+    assert await resolve_project_id(comp) == "pho_prj_from_db"
+
+
+@pytest.mark.asyncio
+async def test_project_id_fallback_standalone_non_uuid_and_no_env_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    comp = PhotonSendMessageComponent()
+    comp.project = ""
+
+    # Simulate Component.get_variable raising ValueError for missing/non-UUID user_id.
+    async def _broken_get_var(name: str, field: str, session: Any) -> Any:
+        raise ValueError("badly formed hexadecimal UUID string")
+
+    monkeypatch.setattr(comp, "get_variable", _broken_get_var)
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_from_env")
+
+    # Request-scoped variable (layer 2) takes precedence over process env.
+    req_token = activate_request_variables({"PHOTON_PROJECT_ID": "pho_prj_from_req"})
+    try:
+        assert await resolve_project_id(comp) == "pho_prj_from_req"
+    finally:
+        reset_request_variables(req_token)
+
+    # Without request variables, falls back to process env when env fallback is enabled.
+    assert await resolve_project_id(comp) == "pho_prj_from_env"
+
+    # When env fallback is disabled (serving plane), must NOT read os.environ.
+    no_env_token = activate_no_env_fallback(disabled=True)
+    try:
+        assert await resolve_project_id(comp) == ""
+    finally:
+        reset_no_env_fallback(no_env_token)
+
+
+@pytest.mark.asyncio
+async def test_project_id_fallback_variable_not_found_degrades_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    comp = PhotonSendMessageComponent()
+    comp.project = ""
+
+    async def _missing_var(name: str, field: str, session: Any) -> Any:
+        raise VariableNotFoundError("PHOTON_PROJECT_ID not found")
+
+    class _DbLikeService:
+        async def get_variable(self, user_id: UUID, name: str, field: str, session: Any) -> str:
+            raise AssertionError("Should fail with TypeError when called with 1 arg")
+
+    monkeypatch.setattr(comp, "get_variable", _missing_var)
+    monkeypatch.setattr("lfx_photon._base.get_variable_service", lambda: _DbLikeService())
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_layer3")
+
+    assert await resolve_project_id(comp) == "pho_prj_layer3"
+
+
+# ---------------------------------------------------------------------------
+# Paginated listResources (>50 resources) & platform-aware From filtering
+# ---------------------------------------------------------------------------
+
+
+def test_is_owned_active_agent_platform_rules() -> None:
+    active = {"res_tg_active", "res_imsg_active"}
+
+    # Telegram: requires resourceId AND active membership; excludes foreign bots (details: {}).
+    assert is_owned_active_agent(
+        {"id": "pho_usr_tg1", "kind": "agent", "platform": "telegram", "details": {"resourceId": "res_tg_active"}},
+        active,
+    )
+    assert not is_owned_active_agent(
+        {"id": "pho_usr_tg_foreign", "kind": "agent", "platform": "telegram", "details": {}},
+        active,
+    )
+    assert not is_owned_active_agent(
+        {"id": "pho_usr_tg_retired", "kind": "agent", "platform": "telegram", "details": {"resourceId": "res_retired"}},
+        active,
+    )
+    # Telegram degrades when active_resource_ids is None, still requiring resourceId.
+    assert is_owned_active_agent(
+        {"id": "pho_usr_tg1", "kind": "agent", "platform": "telegram", "details": {"resourceId": "res_tg_active"}},
+        None,
+    )
+    assert not is_owned_active_agent(
+        {"id": "pho_usr_tg_foreign", "kind": "agent", "platform": "telegram", "details": {}},
+        None,
+    )
+
+    # iMessage / WhatsApp: preserve shared lines without resourceId/managedBy; exclude managedBy.
+    assert is_owned_active_agent(
+        {"id": "pho_usr_im_shared", "kind": "agent", "platform": "imessage", "details": {"type": "shared"}},
+        active,
+    )
+    assert is_owned_active_agent(
+        {"id": "pho_usr_wa_shared", "kind": "agent", "platform": "whatsapp", "details": {}},
+        active,
+    )
+    assert not is_owned_active_agent(
+        {
+            "id": "pho_usr_im_other",
+            "kind": "agent",
+            "platform": "imessage",
+            "details": {"managedBy": "pho_prj_other"},
+        },
+        active,
+    )
+    assert not is_owned_active_agent(
+        {
+            "id": "pho_usr_im_retired",
+            "kind": "agent",
+            "platform": "imessage",
+            "details": {"resourceId": "res_retired"},
+        },
+        active,
+    )
+    assert not is_owned_active_agent(
+        {"id": "pho_usr_person", "kind": "person", "platform": "imessage", "details": {}},
+        active,
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_project_agent_users_paginates_over_50_active_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = patch_photon(monkeypatch)
+    page1_resources = [{"id": f"res_{i}", "state": "active"} for i in range(60)]
+    page2_resources = [{"id": "res_60_tg", "state": "active"}]
+
+    def _list_resources(_op: str, payload: Any) -> dict[str, Any]:
+        dumped = payload.model_dump(mode="json", by_alias=True)
+        assert dumped["path"]["projectId"] == "pho_prj_1"
+        assert dumped["query"]["state"] == "active"
+        if dumped["query"].get("pageToken") == "tok_2":
+            return {"resources": page2_resources}
+        return {"resources": page1_resources, "nextPageToken": "tok_2"}
+
+    state.on("projects.platforms", "list_resources", _list_resources)
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_tg_owned",
+                    "kind": "agent",
+                    "platform": "telegram",
+                    "handle": "my_bot",
+                    "details": {"resourceId": "res_60_tg"},
+                },
+                {
+                    "id": "pho_usr_tg_foreign",
+                    "kind": "agent",
+                    "platform": "telegram",
+                    "handle": "foreign_bot",
+                    "details": {},
+                },
+                {
+                    "id": "pho_usr_im_shared",
+                    "kind": "agent",
+                    "platform": "imessage",
+                    "handle": "+14155550100",
+                    "details": {"type": "shared"},
+                },
+            ]
+        },
+    )
+
+    agents = await list_project_agent_users("pho_sk_test", "pho_prj_1")
+    assert [a["id"] for a in agents] == ["pho_usr_tg_owned", "pho_usr_im_shared"]
+    res_calls = [c for c in state.calls if c.operation == "list_resources"]
+    assert len(res_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_list_project_agent_users_degrades_on_403_platforms_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = patch_photon(monkeypatch)
+    state.on(
+        "projects.platforms",
+        "list_resources",
+        lambda _op, _p: (_ for _ in ()).throw(make_api_error(403, code="FORBIDDEN", detail="missing platforms:read")),
+    )
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_tg_owned",
+                    "kind": "agent",
+                    "platform": "telegram",
+                    "handle": "my_bot",
+                    "details": {"resourceId": "res_1"},
+                },
+                {
+                    "id": "pho_usr_tg_foreign",
+                    "kind": "agent",
+                    "platform": "telegram",
+                    "handle": "other_bot",
+                    "details": {},
+                },
+            ]
+        },
+    )
+
+    agents = await list_project_agent_users("pho_sk_test", "pho_prj_1")
+    assert [a["id"] for a in agents] == ["pho_usr_tg_owned"]
+
+
+# ---------------------------------------------------------------------------
+# update_build_config (pho_ask_, pho_sk_, error handling, Space & From refresh)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_update_build_config_pho_ask_and_graceful_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = patch_photon(monkeypatch)
+    state.on(
+        "organizations",
+        "list_organizations",
+        lambda _op, _p: {"organizations": [{"organizationId": "pho_org_1", "name": "Acme"}]},
+    )
+    state.on(
+        "organizations.projects",
+        "list",
+        lambda _op, _p: {
+            "projects": [
+                {"projectId": "pho_prj_active", "name": "Prod", "deletedAt": None},
+                {"projectId": "pho_prj_deleted", "name": "Old", "deletedAt": "2026-01-01T00:00:00Z"},
+            ]
+        },
+    )
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_1"}]})
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_agent",
+                    "kind": "agent",
+                    "platform": "imessage",
+                    "handle": "+14155550100",
+                    "details": {"resourceId": "res_1", "type": "dedicated"},
+                }
+            ]
+        },
+    )
+    state.on(
+        "projects",
+        "list_spaces",
+        lambda _op, _p: {"items": [{"id": "pho_spc_1", "platform": "imessage", "kind": "direct"}]},
+    )
+
+    comp = PhotonSendMessageComponent()
+    build_config: dict[str, Any] = {
+        "api_key": {"value": "pho_ask_valid", "load_from_db": False},
+        "project": {"value": "", "options": []},
+        "from_line": {"value": "", "options": []},
+        "space": {"value": "", "options": []},
+    }
+
+    # Incomplete key does not raise or hit the API.
+    result = await comp.update_build_config(build_config, "pho_", "api_key")
+    assert result["project"]["options"] == []
+    assert len(state.calls) == 0
+
+    # Valid pho_ask_ populates Project dropdown (excluding deleted projects).
+    result = await comp.update_build_config(build_config, "pho_ask_valid", "api_key")
+    assert result["project"]["options"] == ["Prod (pho_prj_active)"]
+
+    # Selecting a project refreshes From and Space comboboxes.
+    comp.api_key = "pho_ask_valid"
+    result = await comp.update_build_config(build_config, "Prod (pho_prj_active)", "project")
+    assert result["from_line"]["options"] == ["[imessage] +14155550100 (pho_usr_agent)"]
+    assert result["space"]["options"] == ["[imessage] direct (pho_spc_1)"]
+
+    # pho_sk_ skips list_organizations without raising.
+    state.calls.clear()
+    comp.project = "pho_prj_active"
+    await comp.update_build_config(build_config, "pho_sk_proj", "api_key")
+    assert all(c.operation != "list_organizations" for c in state.calls)
+
+    # Auth / network errors never raise out of update_build_config.
+    state.on(
+        "organizations",
+        "list_organizations",
+        lambda _op, _p: (_ for _ in ()).throw(make_api_error(401, code="UNAUTHORIZED", detail="bad key")),
+    )
+    state.on("projects", "list_users", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
+    res = await comp.update_build_config(build_config, "pho_ask_bad", "api_key")
+    assert res is build_config
+
+
+# ---------------------------------------------------------------------------
+# Idempotency-Key casing & error formatting
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_casing_and_error_formatting(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = patch_photon(monkeypatch)
+    state.on(
+        "projects",
+        "send_message",
+        lambda _op, _p: {"id": "pho_msg_1", "space": {"id": "pho_spc_1"}, "status": "dispatched"},
+    )
+    out = await call_project_operation_once(
+        "pho_sk_test",
+        "pho_prj_1",
+        "send_message",
+        SendMessageInput,
+        key="idem-123",
+        body={
+            "spaceId": "pho_spc_1",
+            "senderId": "pho_usr_1",
+            "content": {"type": "text", "format": "plain", "text": "hello"},
+        },
+    )
+    assert out["idempotencyKey"] == "idem-123"
+    assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "idem-123"}
+
+    # Non-keyed write operation must reject call_project_operation_once and send no Idempotency-Key.
+    with pytest.raises(ValueError, match="does not accept Idempotency-Key"):
+        await call_project_operation_once(
+            "pho_sk_test",
+            "pho_prj_1",
+            "create_or_get_user",
+            CreateOrGetUserInput,
+            body={"platform": "imessage", "handle": "+14155550199"},
+        )
+
+    # 4xx error format: Photon API HTTP <status> (<code>): <detail>.
+    state.on(
+        "projects",
+        "send_message",
+        lambda _op, _p: (_ for _ in ()).throw(
+            make_api_error(422, code="UNSUPPORTED_CONTENT", detail="Channel does not support this")
+        ),
+    )
+    with pytest.raises(
+        PhotonAPIError, match=r"^Photon API HTTP 422 \(UNSUPPORTED_CONTENT\): Channel does not support this\.$"
+    ):
+        await call_project_operation_once(
+            "pho_sk_test",
+            "pho_prj_1",
+            "send_message",
+            SendMessageInput,
+            key="idem-422",
+            body={
+                "spaceId": "pho_spc_1",
+                "senderId": "pho_usr_1",
+                "content": {"type": "text", "format": "plain", "text": "hello"},
+            },
+        )
+
+    # 5xx / transport timeout includes retry idempotencyKey.
+    state.on("projects", "send_message", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
+    with pytest.raises(UnknownOutcomeError, match="idem-retry-1") as exc_info:
+        await call_project_operation_once(
+            "pho_sk_test",
+            "pho_prj_1",
+            "send_message",
+            SendMessageInput,
+            key="idem-retry-1",
+            body={
+                "spaceId": "pho_spc_1",
+                "senderId": "pho_usr_1",
+                "content": {"type": "text", "format": "plain", "text": "hello"},
+            },
+        )
+    assert exc_info.value.idempotency_key == "idem-retry-1"
+
+    # ResponseValidationError falls back to raw JSON body.
+    state.on(
+        "projects",
+        "get_message",
+        lambda _op, _p: (_ for _ in ()).throw(make_response_validation_error(json.dumps({"id": "pho_msg_future"}))),
+    )
+    raw = await call_project_operation(
+        "pho_sk_test", "pho_prj_1", "get_message", GetMessageInput, path={"messageId": "pho_msg_future"}
+    )
+    assert raw == {"id": "pho_msg_future"}
+
+
+# ---------------------------------------------------------------------------
+# Photon: Send Message (iMessage, Email, Telegram, Images, Space combobox)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_send_message_imessage_from_to_dedicated_agent_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_ded"}]})
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_agent_ded",
+                    "kind": "agent",
+                    "platform": "imessage",
+                    "handle": "+14155550100",
+                    "details": {"resourceId": "res_ded", "type": "dedicated"},
+                }
+            ]
+        },
+    )
+    state.on(
+        "projects",
+        "create_or_get_user",
+        lambda _op, _p: {"id": "pho_usr_recip", "kind": "person", "platform": "imessage", "handle": "+14155550199"},
+    )
+    state.on(
+        "projects",
+        "create_or_get_space",
+        lambda _op, _p: {
+            "id": "pho_spc_im",
+            "platform": "imessage",
+            "kind": "direct",
+            "participantIds": ["pho_usr_agent_ded", "pho_usr_recip"],
+        },
+    )
+    state.on(
+        "projects",
+        "send_message",
+        lambda _op, _p: {"id": "pho_msg_im", "space": {"id": "pho_spc_im"}, "status": "dispatched"},
+    )
+
+    comp = PhotonSendMessageComponent()
+    comp.api_key = SecretStr("pho_sk_test")
+    comp.project = "pho_prj_1"
+    comp.from_line = "+14155550100"
+    comp.to = "+14155550199"
+    comp.text_format = "markdown"
+    comp.text = "Hello **world**"
+    comp.idempotency_key = "msg-im-1"
+
+    result = await comp.photon_send_message()
+    assert result.data["id"] == "pho_msg_im"
+    assert result.data["idempotencyKey"] == "msg-im-1"
+
+    create_user_call = next(c for c in state.calls if c.operation == "create_or_get_user")
+    assert "headers" not in create_user_call.dumped or not create_user_call.dumped.get("headers")
+
+    create_space_call = next(c for c in state.calls if c.operation == "create_or_get_space")
+    assert create_space_call.dumped["body"]["participantIds"] == ["pho_usr_agent_ded", "pho_usr_recip"]
+    assert "Idempotency-Key" in create_space_call.dumped["headers"]
+
+    send_call = next(c for c in state.calls if c.operation == "send_message")
+    assert send_call.dumped["headers"] == {"Idempotency-Key": "msg-im-1"}
+    assert send_call.dumped["body"]["content"] == {"type": "text", "format": "markdown", "text": "Hello **world**"}
+
+
+@pytest.mark.asyncio
+async def test_send_message_telegram_rules_and_email_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_tg"}]})
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_tg",
+                    "kind": "agent",
+                    "platform": "telegram",
+                    "handle": "my_bot",
+                    "details": {"resourceId": "res_tg"},
+                }
+            ]
+        },
+    )
+    state.on(
+        "projects",
+        "get_space",
+        lambda _op, _p: {
+            "id": "pho_spc_tg",
+            "platform": "telegram",
+            "kind": "direct",
+            "participantIds": ["pho_usr_tg", "pho_usr_human"],
+        },
+    )
+    state.on("projects", "upload_attachment", lambda _op, _p: {"id": "pho_att_img1"})
+    state.on("projects", "send_message", lambda _op, _p: {"id": "pho_msg_tg", "status": "dispatched"})
+
+    # 1. Pure text on Telegram applies richMessage and omits sendAs.
+    comp = PhotonSendMessageComponent()
+    comp.api_key = "pho_sk_test"
+    comp.project = "pho_prj_1"
+    comp.space = "[telegram] direct (pho_spc_tg)"
+    comp.text_format = "html"
+    comp.text = "<b>Hi</b>"
+    comp.telegram_rich_message = "false"
+    comp.telegram_send_as = "file"
+    comp.email_subject = "Welcome"
+    comp.email_to = "Alice <alice@example.com>"
+    comp.email_cc = "bob@example.com"
+    comp.email_bcc = "audit@example.com"
+    comp.email_reply_to = "Support <support@example.com>"
+    comp.parent_message_id = "pho_msg_parent"
+
+    await comp.photon_send_message()
+    send_call = next(c for c in state.calls if c.operation == "send_message")
+    assert send_call.dumped["body"]["senderId"] == "pho_usr_tg"
+    assert send_call.dumped["body"]["telegram"] == {"richMessage": False}
+    assert send_call.dumped["body"]["parentMessageId"] == "pho_msg_parent"
+    assert send_call.dumped["body"]["email"] == {
+        "subject": "Welcome",
+        "to": [{"address": "alice@example.com", "name": "Alice"}],
+        "cc": [{"address": "bob@example.com"}],
+        "bcc": [{"address": "audit@example.com"}],
+        "replyTo": [{"address": "support@example.com", "name": "Support"}],
+    }
+
+    # 2. Group (text + image) applies sendAs='file' and omits richMessage.
+    state.calls.clear()
+    img_path = tmp_path / "photo.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    comp.images = [Data(data={"file_path": str(img_path)})]
+    comp.email_subject = ""
+    comp.email_to = ""
+    comp.email_cc = ""
+    comp.email_bcc = ""
+    comp.email_reply_to = ""
+    await comp.photon_send_message()
+
+    upload_call = next(c for c in state.calls if c.operation == "upload_attachment")
+    assert isinstance(upload_call.payload.body, UploadFile)
+    assert upload_call.payload.body.filename == "photo.png"
+    assert upload_call.payload.body.content_type == "image/png"
+    assert "Idempotency-Key" in upload_call.dumped["headers"]
+
+    group_send = next(c for c in state.calls if c.operation == "send_message")
+    assert group_send.dumped["body"]["content"]["type"] == "group"
+    assert group_send.dumped["body"]["telegram"] == {"sendAs": "file"}
+
+    # 3. Telegram From + To raises actionable error.
+    comp.space = ""
+    comp.from_line = "[telegram] my_bot (pho_usr_tg)"
+    comp.to = "someone"
+    comp.images = []
+    with pytest.raises(ValueError, match="Telegram does not support creating new conversations"):
+        await comp.photon_send_message()
+
+
+@pytest.mark.asyncio
+async def test_send_message_email_from_to_creates_new_thread_and_honors_staging_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PHOTON_API_URL", "https://api.staging.photon.codes")
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_em"}]})
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_em_agent",
+                    "kind": "agent",
+                    "platform": "email",
+                    "handle": "bot@example.com",
+                    "details": {"resourceId": "res_em"},
+                }
+            ]
+        },
+    )
+    state.on(
+        "projects",
+        "create_or_get_user",
+        lambda _op, _p: {
+            "id": "pho_usr_em_recip",
+            "kind": "person",
+            "platform": "email",
+            "handle": "alice@example.com",
+        },
+    )
+    space_counter = 0
+
+    def _create_space(_op: str, _p: Any) -> dict[str, Any]:
+        nonlocal space_counter
+        space_counter += 1
+        return {
+            "id": f"pho_spc_em_{space_counter}",
+            "platform": "email",
+            "kind": "direct",
+            "participantIds": ["pho_usr_em_agent", "pho_usr_em_recip"],
+        }
+
+    state.on("projects", "create_or_get_space", _create_space)
+    state.on("projects", "send_message", lambda _op, _p: {"id": "pho_msg_em", "status": "dispatched"})
+
+    comp = PhotonSendMessageComponent()
+    comp.api_key = "pho_sk_test"
+    comp.project = "pho_prj_1"
+    comp.from_line = "bot@example.com"
+    comp.to = "alice@example.com"
+    comp.text_format = "plain"
+    comp.text = "First thread"
+    comp.email_subject = "Thread 1"
+    comp.idempotency_key = "em-thread-1"
+    await comp.photon_send_message()
+
+    comp.text = "Second thread"
+    comp.email_subject = "Thread 2"
+    comp.idempotency_key = "em-thread-2"
+    await comp.photon_send_message()
+
+    space_calls = [c for c in state.calls if c.operation == "create_or_get_space"]
+    assert len(space_calls) == 2
+    assert space_calls[0].dumped["headers"]["Idempotency-Key"] != space_calls[1].dumped["headers"]["Idempotency-Key"]
+    assert all(url == "https://api.staging.photon.codes" for url in state.base_urls)
+
+
+# ---------------------------------------------------------------------------
+# Photon: Send Attachment (attachment + caption/sendAs vs voice omitting both)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_send_attachment_regular_and_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_tg"}]})
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_tg",
+                    "kind": "agent",
+                    "platform": "telegram",
+                    "handle": "my_bot",
+                    "details": {"resourceId": "res_tg"},
+                }
+            ]
+        },
+    )
+    state.on(
+        "projects",
+        "get_space",
+        lambda _op, _p: {
+            "id": "pho_spc_tg",
+            "platform": "telegram",
+            "kind": "direct",
+            "participantIds": ["pho_usr_tg", "pho_usr_u1"],
+        },
+    )
+    state.on("projects", "upload_attachment", lambda _op, _p: {"id": "pho_att_doc"})
+    state.on("projects", "send_message", lambda _op, _p: {"id": "pho_msg_att", "status": "dispatched"})
+
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.7 test")
+
+    comp = PhotonSendAttachmentComponent()
+    comp.api_key = "pho_sk_test"
+    comp.project = "pho_prj_1"
+    comp.space = Message(text="pho_spc_tg")
+    comp.file = str(pdf)
+    comp.send_as_voice = False
+    comp.caption = "Monthly report"
+    comp.telegram_send_as = "file"
+    comp.idempotency_key = "att-key-1"
+
+    out = await comp.send_attachment()
+    assert out.data["idempotencyKey"] == "att-key-1"
+    send_call = next(c for c in state.calls if c.operation == "send_message")
+    assert send_call.dumped["body"]["content"] == {
+        "type": "attachment",
+        "attachmentId": "pho_att_doc",
+        "metadata": {"caption": {"format": "plain", "text": "Monthly report"}},
+    }
+    assert send_call.dumped["body"]["telegram"] == {"sendAs": "file"}
+
+    # Voice message must omit caption and telegram.sendAs.
+    state.calls.clear()
+    audio = tmp_path / "note.ogg"
+    audio.write_bytes(b"OggSfake")
+    comp.file = str(audio)
+    comp.send_as_voice = True
+    await comp.send_attachment()
+
+    voice_call = next(c for c in state.calls if c.operation == "send_message")
+    assert voice_call.dumped["body"]["content"] == {"type": "voice", "attachmentId": "pho_att_doc"}
+    assert "telegram" not in voice_call.dumped["body"]
+
+
+# ---------------------------------------------------------------------------
+# Photon: Fetch Attachment (storage vs standalone temp dir, non-UUID session_id)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fetch_attachment_storage_and_temp_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = patch_photon(monkeypatch)
+    state.on(
+        "projects",
+        "get_attachment",
+        lambda _op, _p: {
+            "id": "pho_att_1",
+            "filename": "../../evil.png",
+            "contentType": "image/png",
+            "sizeBytes": 4,
+        },
+    )
+    state.on("projects", "download_attachment", lambda _op, _p: b"PNG!")
+
+    # 1. With Langflow storage service and non-UUID pho_spc_... session_id.
+    storage = _DummyStorage()
+    monkeypatch.setattr("lfx_photon.components.photon.fetch_attachment.get_storage_service", lambda: storage)
+
+    comp = PhotonFetchAttachmentComponent()
+    comp.api_key = "pho_sk_test"
+    comp.project = "pho_prj_1"
+    comp.attachment_id = "pho_att_1"
+    flow_id = str(uuid4())
+    comp._vertex = cast(Any, SimpleNamespace(graph=SimpleNamespace(flow_id=flow_id, session_id="pho_spc_123")))
+
+    att_data = await comp.fetch_attachment()
+    assert att_data.data["id"] == "pho_att_1"
+    assert att_data.data["file_path"].endswith("/pho_att_1.png")
+    assert "evil" not in att_data.data["file_path"]
+    assert len(storage.saved) == 1
+    assert storage.saved[0][1] == "pho_att_1.png"
+    assert storage.saved[0][2] == b"PNG!"
+
+    # Stub resolve_output to verify fetch_attachment_file reuses Attachment output and preserves session_id.
+    async def _resolve_cached(name: str) -> Data:
+        assert name == "attachment"
+        return att_data
+
+    monkeypatch.setattr(comp, "resolve_output", _resolve_cached)
+    file_msg = await comp.fetch_attachment_file()
+    assert file_msg.files == [att_data.data["file_path"]]
+    assert file_msg.session_id == "pho_spc_123"
+
+    # 2. Standalone lfx fallback (no storage service) writes to temp directory.
+    monkeypatch.setattr("lfx_photon.components.photon.fetch_attachment.get_storage_service", lambda: None)
+    comp._vertex = None
+    standalone_data = await comp.fetch_attachment()
+    saved = Path(standalone_data.data["file_path"])
+    assert saved.is_file()
+    assert saved.name == "pho_att_1.png"
+    assert saved.read_bytes() == b"PNG!"
