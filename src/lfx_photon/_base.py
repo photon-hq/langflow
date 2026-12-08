@@ -130,6 +130,9 @@ def unwrap_secret(value: Any) -> str:
     return str(value).strip()
 
 
+_TRAILING_PAREN_ID_RE = re.compile(r"\(([A-Za-z0-9_-]+)\)\s*$")
+
+
 def extract_prefixed_id(value: Any, prefix: str) -> str:
     """Extract a typed Photon ID (e.g. pho_prj_...) from a raw value or combobox label."""
     text = unwrap_secret(value)
@@ -137,8 +140,8 @@ def extract_prefixed_id(value: Any, prefix: str) -> str:
         return ""
     if text.startswith(prefix):
         return text
-    match = re.search(rf"\(({re.escape(prefix)}[A-Za-z0-9_-]+)\)\s*$", text)
-    if match:
+    match = _TRAILING_PAREN_ID_RE.search(text)
+    if match and match.group(1).startswith(prefix):
         return match.group(1)
     return text
 
@@ -276,12 +279,15 @@ async def call_project_operation_once(
     operation: str,
     input_type: type[BaseModel],
     key: str | None = None,
+    *,
+    retry_key: str | None = None,
     **request: Any,
 ) -> dict[str, Any]:
     """Run a keyed write operation with Idempotency-Key and append local idempotencyKey."""
     if operation not in KEYED_WRITE_OPERATIONS:
         raise ValueError(f"Operation {operation!r} does not accept Idempotency-Key.")
     idempotency_key = (key or "").strip() or str(uuid4())
+    reported_retry_key = (retry_key or "").strip() or idempotency_key
     headers = dict(request.pop("headers", {}))
     headers["Idempotency-Key"] = idempotency_key
     try:
@@ -295,8 +301,8 @@ async def call_project_operation_once(
         )
     except UnknownOutcomeError as error:
         raise UnknownOutcomeError(
-            f"{error} Photon may have handled this request; retry with idempotencyKey {idempotency_key}.",
-            idempotency_key=idempotency_key,
+            f"{error} Photon may have handled this request; retry with idempotencyKey {reported_retry_key}.",
+            idempotency_key=reported_retry_key,
         ) from None
     if not isinstance(result, dict):
         raise ValueError(f"Unexpected Photon response type for {operation}: {type(result).__name__}.")
@@ -651,6 +657,12 @@ async def resolve_send_target(
         platform = str(space.get("platform") or "")
         if from_text:
             sender = await resolve_from_agent(api_key, project_id, from_text)
+            participant_ids = space.get("participantIds") or []
+            if participant_ids and sender.get("id") not in participant_ids:
+                raise ValueError(
+                    f"Selected From line {sender.get('id')} is not a participant in space {space_id}. "
+                    "Clear From to use the space's own sending line, or choose a line in that space."
+                )
         else:
             sender = await resolve_space_own_agent(api_key, project_id, space)
         return space_id, str(sender["id"]), platform
@@ -681,6 +693,7 @@ async def resolve_send_target(
         "create_or_get_space",
         CreateOrGetSpaceInput,
         key=space_key,
+        retry_key=idempotency_key,
         body={"platform": platform, "participantIds": participants},
     )
     return str(space["id"]), str(sender["id"]), platform
@@ -778,6 +791,7 @@ async def upload_file_attachment(
     path: str,
     data: bytes,
     idempotency_key: str,
+    retry_key: str | None = None,
 ) -> dict[str, Any]:
     """Upload raw bytes to Photon using photonhq-api 0.10.0 UploadFile and Idempotency-Key."""
     content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
@@ -789,6 +803,7 @@ async def upload_file_attachment(
         "upload_attachment",
         UploadAttachmentInput,
         key=idempotency_key,
+        retry_key=retry_key,
         body=upload,
     )
 

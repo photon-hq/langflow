@@ -201,6 +201,7 @@ class PhotonSendAttachmentComponent(PhotonComponent):
             path=file_path,
             data=file_bytes,
             idempotency_key=upload_key,
+            retry_key=key,
         )
 
         is_voice = bool(getattr(self, "send_as_voice", False))

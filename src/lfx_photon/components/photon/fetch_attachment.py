@@ -10,7 +10,7 @@ from pathlib import Path
 from lfx.io import MessageTextInput, Output
 from lfx.schema.data import Data
 from lfx.schema.message import Message
-from lfx.services.deps import get_storage_service
+from lfx.services.deps import get_settings_service, get_storage_service
 from photon_api.rpc_generated import DownloadAttachmentInput, GetAttachmentInput
 
 from lfx_photon._base import PhotonComponent, unwrap_secret
@@ -24,6 +24,44 @@ def _flow_storage_folder(flow_id: str) -> str:
         return str(flow_storage_scope(flow_id))
     except ImportError:
         return flow_id.strip()
+
+
+def _component_storage_scopes(component: object) -> tuple[str, ...]:
+    """Return lfx file-access scopes on lfx>=1.13.3, or an empty tuple on 1.13.0-1.13.2."""
+    try:
+        from lfx.utils.file_path_security import component_file_access_scopes
+
+        return tuple(component_file_access_scopes(component))
+    except ImportError:
+        return ()
+
+
+def _permitted_fallback_root(folder: str | None) -> Path | None:
+    """Return an lfx-permitted directory inside settings.config_dir when available."""
+    try:
+        settings_service = get_settings_service()
+        raw_config_dir = getattr(getattr(settings_service, "settings", None), "config_dir", None)
+    except Exception:
+        return None
+    if not raw_config_dir:
+        return None
+    base_root = Path(str(raw_config_dir)).resolve()
+    if folder and folder not in {".", ".."} and not any(ch in folder for ch in ("/", "\\", "\x00")):
+        scoped = (base_root / folder).resolve()
+        if scoped.is_relative_to(base_root):
+            return scoped
+    return base_root
+
+
+def _write_fallback_file(parent_root: Path | None, file_name: str, data: bytes) -> str:
+    if parent_root is not None:
+        parent_root.mkdir(parents=True, exist_ok=True)
+        target_dir = Path(tempfile.mkdtemp(prefix="lfx-photon-", dir=str(parent_root)))
+    else:
+        target_dir = Path(tempfile.mkdtemp(prefix="lfx-photon-"))
+    target = target_dir / file_name
+    target.write_bytes(data)
+    return str(target)
 
 
 class PhotonFetchAttachmentComponent(PhotonComponent):
@@ -93,15 +131,17 @@ class PhotonFetchAttachmentComponent(PhotonComponent):
         return Message(text="", files=[file_path])
 
     async def _save_file(self, file_name: str, data: bytes) -> str:
-        """Save bytes into Langflow flow storage, falling back to a temp dir in standalone lfx."""
+        """Save bytes into Langflow flow storage, or into lfx's permitted config_dir in standalone lfx."""
         storage = get_storage_service()
         save_file = getattr(storage, "save_file", None) if storage is not None else None
         graph = getattr(self, "graph", None)
         flow_id = getattr(graph, "flow_id", None) if graph is not None else None
-        if not callable(save_file) or not flow_id:
-            target = Path(tempfile.mkdtemp(prefix="lfx-photon-")) / file_name
-            await asyncio.to_thread(target.write_bytes, data)
-            return str(target)
-        folder = _flow_storage_folder(str(flow_id))
-        await save_file(flow_id=folder, file_name=file_name, data=data)
-        return f"{folder}/{file_name}"
+        folder: str | None = _flow_storage_folder(str(flow_id)) if flow_id else None
+        if not folder:
+            scopes = _component_storage_scopes(self)
+            folder = scopes[0] if scopes else None
+        if callable(save_file) and folder:
+            await save_file(flow_id=folder, file_name=file_name, data=data)
+            return f"{folder}/{file_name}"
+        parent_root = _permitted_fallback_root(folder)
+        return await asyncio.to_thread(_write_fallback_file, parent_root, file_name, data)

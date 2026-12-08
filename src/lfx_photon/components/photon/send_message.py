@@ -220,6 +220,7 @@ class PhotonSendMessageComponent(PhotonComponent):
                 path=path,
                 data=file_bytes,
                 idempotency_key=upload_key,
+                retry_key=key,
             )
             parts.append({"type": "attachment", "attachmentId": attachment["id"]})
 

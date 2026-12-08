@@ -936,7 +936,10 @@ async def test_send_attachment_regular_and_voice(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
-async def test_fetch_attachment_storage_and_temp_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_fetch_attachment_storage_and_temp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     state = patch_photon(monkeypatch)
     state.on(
         "projects",
@@ -979,21 +982,147 @@ async def test_fetch_attachment_storage_and_temp_fallback(monkeypatch: pytest.Mo
     assert file_msg.files == [att_data.data["file_path"]]
     assert file_msg.session_id == "pho_spc_123"
 
-    # 2. Standalone lfx fallback (no storage service) writes to temp directory & strips MIME parameters.
+    # 2. Standalone lfx fallback writes inside settings.config_dir & strips MIME parameters.
+    from lfx.services.deps import get_settings_service
+
     monkeypatch.setattr("lfx_photon.components.photon.fetch_attachment.get_storage_service", lambda: None)
+    settings_service = get_settings_service()
+    if settings_service is not None:
+        monkeypatch.setattr(settings_service.settings, "config_dir", str(tmp_path))
     state.on(
         "projects",
         "get_attachment",
         lambda _op, _p: {
-            "id": "pho_att_voice",
-            "filename": "note.ogg",
-            "contentType": "audio/ogg; codecs=opus",
-            "sizeBytes": 4,
+            "id": "pho_att_note",
+            "filename": "note.txt",
+            "contentType": "text/plain; charset=utf-8",
+            "sizeBytes": 5,
         },
     )
+    state.on("projects", "download_attachment", lambda _op, _p: b"hello")
     comp._vertex = None
     standalone_data = await comp.fetch_attachment()
     saved = Path(standalone_data.data["file_path"])
     assert saved.is_file()
-    assert saved.name in {"pho_att_voice.ogg", "pho_att_voice.oga"}
-    assert saved.read_bytes() == b"PNG!"
+    assert saved.name == "pho_att_note.txt"
+    assert saved.read_bytes() == b"hello"
+    if settings_service is not None:
+        assert saved.resolve().is_relative_to(tmp_path.resolve())
+        standalone_msg = Message(text="", files=[str(saved)])
+        content_dicts = standalone_msg.get_file_content_dicts()
+        assert len(content_dicts) == 1
+        assert "hello" in str(content_dicts[0])
+
+    # 3. Standalone lfx with flow_id (no storage service) saves inside config_dir/<flow_scope>.
+    comp._vertex = cast(Any, SimpleNamespace(graph=SimpleNamespace(flow_id=flow_id, session_id="pho_spc_123")))
+    scoped_data = await comp.fetch_attachment()
+    scoped_path = Path(scoped_data.data["file_path"])
+    assert scoped_path.is_file()
+    if settings_service is not None:
+        assert scoped_path.resolve().is_relative_to(tmp_path.resolve())
+        try:
+            from lfx.utils.file_path_security import enforce_current_file_access, file_access_scope, flow_storage_scope
+
+            with file_access_scope([flow_storage_scope(flow_id)]):
+                assert enforce_current_file_access(scoped_path) == scoped_path.resolve()
+        except ImportError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_send_target_rejects_non_participant_from_and_reports_parent_retry_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_a"}, {"id": "res_b"}]})
+    state.on(
+        "projects",
+        "get_user",
+        lambda _op, p: {
+            "id": p.path.user_id,
+            "kind": "agent",
+            "platform": "imessage",
+            "handle": "+14155550101" if p.path.user_id == "pho_usr_a" else "+14155550102",
+            "details": {"resourceId": "res_a" if p.path.user_id == "pho_usr_a" else "res_b", "type": "dedicated"},
+        },
+    )
+    state.on(
+        "projects",
+        "get_space",
+        lambda _op, _p: {
+            "id": "pho_spc_b",
+            "platform": "imessage",
+            "kind": "direct",
+            "participantIds": ["pho_usr_b", "pho_usr_customer"],
+        },
+    )
+
+    # 1. Explicit From not in selected Space must raise an actionable error instead of submitting an invalid senderId.
+    comp = PhotonSendMessageComponent()
+    comp.api_key = "pho_sk_test"
+    comp.project = "pho_prj_1"
+    comp.space = "pho_spc_b"
+    comp.from_line = "[imessage] +14155550101 (pho_usr_a)"
+    comp.text = "hi"
+    with pytest.raises(ValueError, match="not a participant in space pho_spc_b"):
+        await comp.photon_send_message()
+
+    # 2. Explicit From that IS a participant in Space succeeds.
+    state.on("projects", "send_message", lambda _op, _p: {"id": "pho_msg_ok", "status": "dispatched"})
+    comp.from_line = "[imessage] +14155550102 (pho_usr_b)"
+    ok = await comp.photon_send_message()
+    assert ok.data["id"] == "pho_msg_ok"
+
+    # 3. Subordinate create_or_get_space timeout reports the PARENT idempotencyKey so retrying reuses the exact sub-key.
+    state.calls.clear()
+    state.on(
+        "projects",
+        "create_or_get_user",
+        lambda _op, _p: {"id": "pho_usr_customer", "kind": "person", "platform": "imessage", "handle": "+14155550199"},
+    )
+    state.on("projects", "create_or_get_space", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
+    comp.space = ""
+    comp.to = "+14155550199"
+    comp.idempotency_key = "parent-key-email-1"
+    with pytest.raises(UnknownOutcomeError, match="parent-key-email-1") as space_exc:
+        await comp.photon_send_message()
+    assert space_exc.value.idempotency_key == "parent-key-email-1"
+    first_space_key = next(c for c in state.calls if c.operation == "create_or_get_space").dumped["headers"][
+        "Idempotency-Key"
+    ]
+
+    # Retrying with the reported parent key derives the exact same space sub-key.
+    state.calls.clear()
+    state.on(
+        "projects",
+        "create_or_get_space",
+        lambda _op, _p: {
+            "id": "pho_spc_b",
+            "platform": "imessage",
+            "kind": "direct",
+            "participantIds": ["pho_usr_b", "pho_usr_customer"],
+        },
+    )
+    comp.idempotency_key = space_exc.value.idempotency_key
+    await comp.photon_send_message()
+    retry_space_key = next(c for c in state.calls if c.operation == "create_or_get_space").dumped["headers"][
+        "Idempotency-Key"
+    ]
+    assert retry_space_key == first_space_key
+
+    # 4. Subordinate upload_attachment timeout in Send Attachment also reports the PARENT idempotencyKey.
+    state.calls.clear()
+    state.on("projects", "upload_attachment", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
+    doc = tmp_path / "doc.pdf"
+    doc.write_bytes(b"%PDF-1.7")
+    att_comp = PhotonSendAttachmentComponent()
+    att_comp.api_key = "pho_sk_test"
+    att_comp.project = "pho_prj_1"
+    att_comp.space = "pho_spc_b"
+    att_comp.from_line = "[imessage] +14155550102 (pho_usr_b)"
+    att_comp.file = str(doc)
+    att_comp.idempotency_key = "parent-att-key-1"
+    with pytest.raises(UnknownOutcomeError, match="parent-att-key-1") as upload_exc:
+        await att_comp.photon_send_attachment()
+    assert upload_exc.value.idempotency_key == "parent-att-key-1"
