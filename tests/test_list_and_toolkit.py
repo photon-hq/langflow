@@ -343,6 +343,91 @@ async def test_toolkit_get_space_non_fanout_and_50_cap(monkeypatch: pytest.Monke
     assert resp_full["participantsTruncated"] is True
     assert sum(1 for c in state.calls if c.operation == "get_user") == 50
 
+    # A single participant 404 does not fail the entire get_space response.
+    state.on(
+        "projects",
+        "get_space",
+        lambda _op, _p: {
+            "id": "pho_spc_partial",
+            "platform": "imessage",
+            "kind": "group",
+            "participantIds": ["pho_usr_ok", "pho_usr_gone"],
+        },
+    )
+
+    def _get_user_partial(_op: str, p: Any) -> dict[str, Any]:
+        if p.path.user_id == "pho_usr_gone":
+            raise make_api_error(404, code="USER_NOT_FOUND", detail="User missing")
+        return {"id": p.path.user_id, "handle": "+14155550199"}
+
+    state.on("projects", "get_user", _get_user_partial)
+    resp_partial = json.loads(
+        await tools["get_space"].ainvoke({"space_id": "pho_spc_partial", "include_participants": True})
+    )
+    assert len(resp_partial["participants"]) == 2
+    assert resp_partial["participants"][0]["id"] == "pho_usr_ok"
+    assert "error" in resp_partial["participants"][1]
+
+
+@pytest.mark.asyncio
+async def test_toolkit_create_or_get_space_does_not_inject_second_agent_on_same_platform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = patch_photon(monkeypatch)
+    state.on(
+        "projects.platforms",
+        "list_resources",
+        lambda _op, _p: {"resources": [{"id": "res_wa_1"}, {"id": "res_wa_2"}]},
+    )
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_wa_1",
+                    "kind": "agent",
+                    "platform": "whatsapp",
+                    "handle": "+14155550101",
+                    "details": {"resourceId": "res_wa_1"},
+                },
+                {
+                    "id": "pho_usr_wa_2",
+                    "kind": "agent",
+                    "platform": "whatsapp",
+                    "handle": "+14155550102",
+                    "details": {"resourceId": "res_wa_2"},
+                },
+            ]
+        },
+    )
+    state.on(
+        "projects",
+        "create_or_get_space",
+        lambda _op, p: {"id": "pho_spc_wa", "participantIds": p.body.participantIds},
+    )
+
+    comp = PhotonToolkitComponent()
+    comp.api_key = "pho_sk_test"
+    comp.project = "pho_prj_1"
+    comp.from_line = "[whatsapp] +14155550101 (pho_usr_wa_1)"
+    tools = _tool_map(await comp._get_tools())
+
+    # participant_ids already includes pho_usr_wa_2 -> must NOT inject pho_usr_wa_1.
+    out = json.loads(
+        await tools["create_or_get_space"].ainvoke(
+            {"platform": "whatsapp", "participant_ids": ["pho_usr_wa_2", "pho_usr_customer"]}
+        )
+    )
+    assert out["participantIds"] == ["pho_usr_wa_2", "pho_usr_customer"]
+    assert state.calls[-1].dumped["body"]["participantIds"] == ["pho_usr_wa_2", "pho_usr_customer"]
+
+    # When agent is omitted, Default From (pho_usr_wa_1) is auto-included.
+    out_auto = json.loads(
+        await tools["create_or_get_space"].ainvoke({"platform": "whatsapp", "participant_ids": ["pho_usr_customer"]})
+    )
+    assert out_auto["participantIds"] == ["pho_usr_wa_1", "pho_usr_customer"]
+
 
 @pytest.mark.asyncio
 async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,6 +446,17 @@ async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch:
                     "details": {"resourceId": "res_im", "type": "dedicated"},
                 }
             ]
+        },
+    )
+    state.on(
+        "projects",
+        "get_user",
+        lambda _op, _p: {
+            "id": "pho_usr_im",
+            "kind": "agent",
+            "platform": "imessage",
+            "handle": "+14155550100",
+            "details": {"resourceId": "res_im", "type": "dedicated"},
         },
     )
     state.on(

@@ -30,6 +30,7 @@ from photon_api.rpc_generated import (
     ShareSpaceProfileInput,
 )
 
+from lfx_photon import _base
 from lfx_photon._base import (
     PhotonAPIError,
     PhotonComponent,
@@ -44,7 +45,7 @@ from lfx_photon._base import (
     resolve_space_own_agent,
     unwrap_secret,
 )
-from lfx_photon._queries import build_messages_query, build_spaces_query, filter_control_messages
+from lfx_photon._queries import build_messages_query, build_spaces_query, build_users_query, filter_control_messages
 from lfx_photon._toolkit_schemas import (
     ALL_TOOLS,
     DEFAULT_READ_TOOLS,
@@ -179,6 +180,8 @@ class PhotonToolkitComponent(PhotonComponent):
     ) -> dict[str, Any]:
         if field_name == "read_only":
             self.read_only = bool(field_value)
+        elif isinstance(build_config.get("read_only"), Mapping) and "value" in build_config["read_only"]:
+            self.read_only = bool(build_config["read_only"]["value"])
         return await super().update_build_config(build_config, field_value, field_name)
 
     def build_metadata(self) -> Data:
@@ -228,22 +231,40 @@ class PhotonToolkitComponent(PhotonComponent):
         )
         return str(agent["id"])
 
-    async def _resolve_agent_for_platform(
+    async def _resolve_agent_for_space_creation(
         self,
         api_key: str,
         project_id: str,
         platform: str,
+        participant_ids: list[str],
         explicit_sender_id: str | None,
     ) -> dict[str, Any] | None:
         if explicit_sender_id and explicit_sender_id.strip():
             return await resolve_from_agent(api_key, project_id, explicit_sender_id)
-        default_from = unwrap_secret(getattr(self, "from_line", ""))
-        if default_from:
-            agent = await resolve_from_agent(api_key, project_id, default_from)
-            if agent.get("platform") == platform:
-                return agent
+
         agents = await list_project_agent_users(api_key, project_id)
         on_platform = [a for a in agents if a.get("platform") == platform]
+
+        # If participant_ids already includes one of this project's active agents on this platform,
+        # keep it instead of injecting a second agent line.
+        participant_set = {pid.strip() for pid in participant_ids if pid.strip()}
+        existing_agents = [a for a in on_platform if a.get("id") in participant_set]
+        if existing_agents:
+            dedicated_existing = [
+                a
+                for a in existing_agents
+                if isinstance(a.get("details"), Mapping) and a["details"].get("type") == "dedicated"
+            ]
+            return dedicated_existing[0] if dedicated_existing else existing_agents[0]
+
+        default_from = unwrap_secret(getattr(self, "from_line", ""))
+        if default_from:
+            try:
+                agent = await resolve_from_agent(api_key, project_id, default_from, agents=agents)
+            except ValueError:
+                agent = None
+            if agent is not None and agent.get("platform") == platform:
+                return agent
         if len(on_platform) == 1:
             return on_platform[0]
         dedicated = [
@@ -523,7 +544,9 @@ class PhotonToolkitComponent(PhotonComponent):
                         "Wait for the user to message first or use list_spaces."
                     )
                 api_key, project_id = await self._resolve_credentials()
-                agent = await self._resolve_agent_for_platform(api_key, project_id, platform, sender_id)
+                agent = await self._resolve_agent_for_space_creation(
+                    api_key, project_id, platform, participant_ids, sender_id
+                )
                 ordered = order_space_participants(platform, agent, participant_ids)
                 if not ordered:
                     raise ValueError("participant_ids must contain at least one valid user ID.")
@@ -558,31 +581,40 @@ class PhotonToolkitComponent(PhotonComponent):
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
                 clean_space = extract_prefixed_id(space_id, "pho_spc_")
-                space = await call_project_operation(
-                    api_key, project_id, "get_space", GetSpaceInput, path={"spaceId": clean_space}
-                )
-                result = dict(space)
-                if include_participants:
-                    raw_ids = result.get("participantIds")
-                    ids = (
-                        [str(pid) for pid in raw_ids if isinstance(pid, str) and pid]
-                        if isinstance(raw_ids, list)
-                        else []
+                async with _base.new_photon_client(api_key) as photon:
+                    space = await call_project_operation(
+                        api_key, project_id, "get_space", GetSpaceInput, client=photon, path={"spaceId": clean_space}
                     )
-                    capped = ids[:MAX_PARTICIPANT_LOOKUP]
-                    sem = asyncio.Semaphore(PARTICIPANT_LOOKUP_CONCURRENCY)
+                    result = dict(space)
+                    if include_participants:
+                        raw_ids = result.get("participantIds")
+                        ids = (
+                            [str(pid) for pid in raw_ids if isinstance(pid, str) and pid]
+                            if isinstance(raw_ids, list)
+                            else []
+                        )
+                        capped = ids[:MAX_PARTICIPANT_LOOKUP]
+                        sem = asyncio.Semaphore(PARTICIPANT_LOOKUP_CONCURRENCY)
 
-                    async def _fetch_user(uid: str) -> dict[str, Any]:
-                        async with sem:
-                            user = await call_project_operation(
-                                api_key, project_id, "get_user", GetUserInput, path={"userId": uid}
-                            )
-                            return dict(user)
+                        async def _fetch_user(uid: str) -> dict[str, Any]:
+                            async with sem:
+                                try:
+                                    user = await call_project_operation(
+                                        api_key,
+                                        project_id,
+                                        "get_user",
+                                        GetUserInput,
+                                        client=photon,
+                                        path={"userId": uid},
+                                    )
+                                    return dict(user)
+                                except PhotonAPIError as err:
+                                    return {"id": uid, "error": str(err)}
 
-                    participants = await asyncio.gather(*(_fetch_user(uid) for uid in capped))
-                    result["participants"] = list(participants)
-                    if len(ids) > MAX_PARTICIPANT_LOOKUP:
-                        result["participantsTruncated"] = True
+                        participants = await asyncio.gather(*(_fetch_user(uid) for uid in capped))
+                        result["participants"] = list(participants)
+                        if len(ids) > MAX_PARTICIPANT_LOOKUP:
+                            result["participantsTruncated"] = True
                 return result
 
             return await self._run_tool(_call)
@@ -617,25 +649,22 @@ class PhotonToolkitComponent(PhotonComponent):
         ) -> str:
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
-                query: dict[str, Any] = {}
-                for key, val in (
-                    ("platform", platform),
-                    ("messageDirection", message_direction),
-                    ("messageResourceId", message_resource_id),
-                    ("messageExcludeContentTypes", message_exclude_content_types),
-                    ("messageCreatedSince", message_created_since),
-                    ("messageCreatedBefore", message_created_before),
-                    ("createdSince", created_since),
-                    ("createdBefore", created_before),
-                    ("updatedSince", updated_since),
-                    ("updatedBefore", updated_before),
-                    ("order", order),
-                    ("orderBy", order_by),
-                    ("pageSize", page_size),
-                    ("pageToken", page_token),
-                ):
-                    if val is not None and val != "":
-                        query[key] = val
+                query = build_users_query(
+                    platform=platform,
+                    message_direction=message_direction,
+                    message_resource_id=message_resource_id,
+                    message_exclude_content_types=message_exclude_content_types,
+                    message_created_since=message_created_since,
+                    message_created_before=message_created_before,
+                    created_since=created_since,
+                    created_before=created_before,
+                    updated_since=updated_since,
+                    updated_before=updated_before,
+                    order=order,
+                    order_by=order_by,
+                    page_size=page_size,
+                    page_token=page_token,
+                )
                 result = await call_project_operation(api_key, project_id, "list_users", ListUsersInput, query=query)
                 return dict(result)
 
@@ -842,21 +871,18 @@ class PhotonToolkitComponent(PhotonComponent):
         ) -> str:
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
-                query: dict[str, Any] = {}
-                for key, val in (
-                    ("platform", platform),
-                    ("messageDirection", message_direction),
-                    ("messageResourceId", message_resource_id),
-                    ("messageExcludeContentTypes", message_exclude_content_types),
-                    ("messageCreatedSince", message_created_since),
-                    ("messageCreatedBefore", message_created_before),
-                    ("createdSince", created_since),
-                    ("createdBefore", created_before),
-                    ("updatedSince", updated_since),
-                    ("updatedBefore", updated_before),
-                ):
-                    if val is not None and val != "":
-                        query[key] = val
+                query = build_users_query(
+                    platform=platform,
+                    message_direction=message_direction,
+                    message_resource_id=message_resource_id,
+                    message_exclude_content_types=message_exclude_content_types,
+                    message_created_since=message_created_since,
+                    message_created_before=message_created_before,
+                    created_since=created_since,
+                    created_before=created_before,
+                    updated_since=updated_since,
+                    updated_before=updated_before,
+                )
                 result = await call_project_operation(api_key, project_id, "count_users", CountUsersInput, query=query)
                 return dict(result)
 

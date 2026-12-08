@@ -165,14 +165,58 @@ def build_spaces_query(
     return query
 
 
+def build_users_query(
+    *,
+    platform: Any = None,
+    message_direction: Any = None,
+    message_resource_id: Any = None,
+    message_exclude_content_types: Any = None,
+    message_created_since: Any = None,
+    message_created_before: Any = None,
+    created_since: Any = None,
+    created_before: Any = None,
+    updated_since: Any = None,
+    updated_before: Any = None,
+    order: Any = None,
+    order_by: Any = None,
+    page_size: int | None = None,
+    page_token: Any = None,
+) -> dict[str, Any]:
+    """Build a Photon listUsers / countUsers query dict."""
+    query: dict[str, Any] = {}
+    pairs: tuple[tuple[str, Any], ...] = (
+        ("platform", unwrap_secret(platform)),
+        ("messageDirection", unwrap_secret(message_direction)),
+        ("messageResourceId", unwrap_secret(message_resource_id)),
+        ("messageExcludeContentTypes", unwrap_secret(message_exclude_content_types)),
+        ("messageCreatedSince", unwrap_secret(message_created_since)),
+        ("messageCreatedBefore", unwrap_secret(message_created_before)),
+        ("createdSince", unwrap_secret(created_since)),
+        ("createdBefore", unwrap_secret(created_before)),
+        ("updatedSince", unwrap_secret(updated_since)),
+        ("updatedBefore", unwrap_secret(updated_before)),
+        ("order", unwrap_secret(order)),
+        ("orderBy", unwrap_secret(order_by)),
+        ("pageToken", unwrap_secret(page_token)),
+    )
+    for key, val in pairs:
+        if val:
+            query[key] = val
+    if page_size is not None and page_size > 0:
+        query["pageSize"] = int(page_size)
+    return query
+
+
 def filter_control_messages(page: Mapping[str, Any]) -> dict[str, Any]:
     """Drop message.read and space.typing.update control records from a message page."""
     raw_items = page.get("items")
     if not isinstance(raw_items, list):
         return dict(page)
-    filtered = [
-        item
-        for item in raw_items
-        if not (isinstance(item, Mapping) and (item.get("content") or {}).get("type") in CONTROL_CONTENT_TYPES)
-    ]
+    filtered = []
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            content = item.get("content")
+            if isinstance(content, Mapping) and content.get("type") in CONTROL_CONTENT_TYPES:
+                continue
+        filtered.append(item)
     return {**page, "items": filtered}
