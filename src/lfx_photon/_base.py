@@ -417,6 +417,7 @@ async def _scan_project_agent_users(
     project_id: str,
     *,
     max_pages: int = MAX_USER_PAGES,
+    platform: str | None = None,
     client: AsyncPhoton | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Scan up to ``max_pages`` pages of listUsers and return (owned_active_agents, truncated)."""
@@ -428,6 +429,8 @@ async def _scan_project_agent_users(
         truncated = False
         for _ in range(max_pages):
             query: dict[str, Any] = {"pageSize": USER_PAGE_SIZE}
+            if platform:
+                query["platform"] = platform
             if page_token:
                 query["pageToken"] = page_token
             page = await call_project_operation(
@@ -531,6 +534,7 @@ async def resolve_from_agent(
     raw_from: Any,
     *,
     agents: Sequence[dict[str, Any]] | None = None,
+    platform: str | None = None,
     client: AsyncPhoton | None = None,
 ) -> dict[str, Any]:
     """Resolve a From field value (combobox label, pho_usr_..., or handle) to an agent user dict."""
@@ -567,10 +571,10 @@ async def resolve_from_agent(
 
     truncated = False
     if agents is not None:
-        candidate_agents = list(agents)
+        candidate_agents = [a for a in agents if not platform or a.get("platform") == platform]
     else:
         candidate_agents, truncated = await _scan_project_agent_users(
-            api_key, project_id, max_pages=MAX_PAGINATION_PAGES, client=client
+            api_key, project_id, max_pages=MAX_PAGINATION_PAGES, platform=platform, client=client
         )
     lowered = extracted.lower()
     matches = [agent for agent in candidate_agents if str(agent.get("handle") or "").strip().lower() == lowered]
@@ -631,13 +635,16 @@ async def resolve_space_own_agent(
                 ):
                     return preferred_agent
 
+        space_platform = str(space.get("platform") or "").strip() or None
         if agents is None:
-            agents = await list_project_agent_users(api_key, project_id, client=photon)
+            agents, _truncated = await _scan_project_agent_users(
+                api_key, project_id, max_pages=MAX_PAGINATION_PAGES, platform=space_platform, client=photon
+            )
         in_space = [agent for agent in agents if agent.get("id") in participant_set]
         if not in_space and participant_ids:
-            # Fallback when the project has >500 users and the space's agent wasn't in the first 500.
+            # Fallback when the project exceeds the listUsers scan cap on this platform.
             active_resource_ids = await list_active_resource_ids(api_key, project_id, client=photon)
-            for pid in participant_ids[:20]:
+            for pid in participant_ids[:50]:
                 try:
                     user = await call_project_operation(
                         api_key, project_id, "get_user", GetUserInput, client=photon, path={"userId": pid}
