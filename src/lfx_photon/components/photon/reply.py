@@ -7,11 +7,10 @@ from typing import Any
 
 from lfx.io import DropdownInput, HandleInput, MultilineInput, Output
 from lfx.schema.data import Data
-from lfx.schema.message import Message
 from lfx.utils.constants import MESSAGE_SENDER_AI, MESSAGE_SENDER_NAME_AI
 from photon_api.rpc_generated import SendMessageInput
 
-from lfx_photon._base import TEXT_FORMATS, PhotonAPIError, PhotonComponent, unwrap_secret
+from lfx_photon._base import TEXT_FORMATS, PhotonAPIError, PhotonComponent, extract_text, unwrap_secret
 from lfx_photon._memory import store_deduplicated_message
 
 
@@ -21,16 +20,6 @@ def _extract_received_dict(raw: Any) -> dict[str, Any]:
     if isinstance(raw, Mapping):
         return dict(raw)
     raise ValueError("Received Message must be a Photon message object from Message Received.")
-
-
-def _extract_reply_text(raw: Any) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, Message):
-        return str(raw.text or "")
-    if isinstance(raw, Data) and isinstance(raw.data, Mapping):
-        return str(raw.data.get(raw.text_key) or "")
-    return str(raw)
 
 
 class PhotonReplyComponent(PhotonComponent):
@@ -77,7 +66,7 @@ class PhotonReplyComponent(PhotonComponent):
             self.graph.exclude_branch_conditionally(self._vertex.id)
 
     async def photon_reply(self) -> Data:
-        reply_text = _extract_reply_text(getattr(self, "text", None))
+        reply_text = extract_text(getattr(self, "text", None))
         if not reply_text or not reply_text.strip():
             self._stop_downstream("Nothing sent: the reply text is empty.")
             return Data(data={})
