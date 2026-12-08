@@ -32,7 +32,7 @@ lfx extension list
 - **Project** (`PHOTON_PROJECT_ID`):
   - With an Account Service Key (`pho_ask_...`), click the refresh button on **Project** to list accessible projects and select one.
   - With a Project API key (`pho_sk_...`), paste your project ID (`pho_prj_...`) into **Project**, or leave **Project** empty to fall back to the Langflow **Generic Global Variable** `PHOTON_PROJECT_ID` (or server environment variable `PHOTON_PROJECT_ID` when env fallback is enabled).
-- **From** and **Space** comboboxes: click the refresh button to populate active project sending lines (`[platform] handle (pho_usr_...)`) and recent conversations (`[platform] kind (pho_spc_...)`). Retired resources and foreign bots are excluded automatically.
+- **From** and **Space** comboboxes: click the refresh button to populate active project sending lines (`[platform] handle (pho_usr_...)`) and recent conversations (`[platform] kind (pho_spc_...)`). Foreign bots (`managedBy` / missing `resourceId` on Telegram) are excluded automatically. Retired resources are excluded when the API key has `platforms:read`; if the key lacks `platforms:read`, resource-tagged lines are retained without an active-resource check and may include unusable retired lines.
 
 ### Staging / custom API base URL
 
@@ -56,7 +56,7 @@ export PHOTON_API_URL=https://api.staging.photon.codes
 
 | Component | Class | Tool Mode | Summary |
 | --- | --- | --- | --- |
-| **Photon: Send Message** | `PhotonSendMessageComponent` | Single-component Tool Mode (`Images` excluded) | Send text (`plain`, `markdown`, or `html`) or text + images to an existing `Space` or `From` + `To`. Supports reply threading, email headers (`Subject`, `To`, `CC`, `BCC`, `Reply-To`), Telegram options (`richMessage`, `sendAs`), and optional `Idempotency Key`. |
+| **Photon: Send Message** | `PhotonSendMessageComponent` | Single-component Tool Mode (`Images` excluded) | Send text (`plain`, `markdown`, or `html`), images, or text + images to an existing `Space` or `From` + `To`. Supports reply threading, email headers (`Subject`, `To`, `CC`, `BCC`, `Reply-To`), Telegram options (`richMessage`, `sendAs`), and optional `Idempotency Key`. |
 | **Photon: Send Attachment** | `PhotonSendAttachmentComponent` | Single-component Tool Mode (`File` excluded) | Upload and send one file or native voice message (`Send as Voice Message`) to a `Space` or `From` + `To`. Supports optional Telegram caption and `sendAs="file"` (omitted for voice). |
 | **Photon: Fetch Attachment** | `PhotonFetchAttachmentComponent` | Disabled (flow-only) | Fetch attachment metadata (`Attachment` JSON output with `file_path`) and download the file into Langflow flow storage (`File` Message output for downstream vision or file components). |
 | **Photon: List Messages** | `PhotonListMessagesComponent` | Single-component Tool Mode | List messages in a project or `Space` with direction, platform, time-bound, sort, and pagination filters. Auto-resolves `perspectiveUserId` when `Space` is given without `Resource ID`. |
@@ -119,7 +119,7 @@ Toggle these on individually in the **Actions** panel when needed:
   - `Images` on **Photon: Send Message** and `File` on **Photon: Send Attachment** stay flow-authored (`tool_mode=False`).
   - **Photon: Fetch Attachment** keeps Tool Mode disabled so models cannot trigger arbitrary attachment downloads.
   - `set_chat_background` only accepts Photon's 24 built-in presets or `none`/`clear=True`.
-- **Default From**: Configure **Default From** on **Photon: Toolkit** to pin which active project sending line is used when the model omits `sender_id` (otherwise auto-resolved from the target `Space` or project).
+- **Default From**: Configure **Default From** on **Photon: Toolkit** to prefer an active project sending line when the model omits `sender_id`. The line is used only when it is a participant of the target `Space`; otherwise the send uses the Space's own active agent line or auto-resolves from the project.
 
 ## Inbound webhook bot setup
 
@@ -127,12 +127,12 @@ Toggle these on individually in the **Actions** panel when needed:
 
 Wire a multi-turn auto-reply bot as follows:
 
-1. **Webhook** (`output_data`) -> **Photon: Message Received** (`Webhook Payload`)
+1. **Webhook** (`JSON` / `output_data`) -> **Photon: Message Received** (`Webhook Payload`)
 2. **Photon: Message Received** (`Text`) -> **Agent** (`Input`)
 3. **Photon: Message Received** (`Message`) -> **Photon: Reply** (`Received Message`)
 4. **Agent** (`Response`) -> **Photon: Reply** (`Text`)
 
-For inbound image or attachment processing (e.g. vision), wire **Photon: Message Received** (`Message`) -> extract `content.attachmentId` -> **Photon: Fetch Attachment** (`Attachment ID`) -> (`File`) -> vision-capable LLM or **Agent**.
+For inbound image or attachment processing (e.g. vision), wire **Photon: Message Received** (`Message`) -> extract the attachment ID (`content.attachmentId` for single `attachment` or `voice` messages, or each attachment part's `attachmentId` inside `content.parts[]` for `group` text-and-image messages, fetching each attachment separately) -> **Photon: Fetch Attachment** (`Attachment ID`) -> (`File`) -> vision-capable LLM or **Agent**.
 
 ### Photon webhook destination configuration
 
@@ -148,7 +148,7 @@ For inbound image or attachment processing (e.g. vision), wire **Photon: Message
 
 ### Webhook security and operational limitations
 
-- **Treat the `?x-api-key=` URL as a secret**: Langflow's built-in `Webhook` component passes only the JSON request body into the flow and does not expose HTTP headers, so the component cannot verify Photon's Standard Webhooks HMAC signature headers directly. Protect the destination URL as a bearer secret—or, if cryptographic Standard Webhooks signature verification is required, place **Langflow's official front-gateway / reverse proxy** in front of `/api/v1/webhook/{flow_id}` to verify Photon's signature headers before forwarding requests to Langflow.
+- **Treat the `?x-api-key=` URL as a secret (and ensure webhook auth is enforced)**: Langflow's built-in `Webhook` component passes only the JSON request body into the flow and does not expose HTTP headers, so the component cannot verify Photon's Standard Webhooks HMAC signature headers directly. On Langflow `1.13.0` and `1.13.1`, keep `LANGFLOW_WEBHOOK_AUTH_ENABLE=True` (setting it to `False` disables API key verification and allows unauthenticated invocation), or run Langflow `1.13.2+` where webhook API key validation is always required. With webhook auth enabled, protect the destination URL as a bearer secret—or, if cryptographic Standard Webhooks signature verification is required, place **Langflow's official front-gateway / reverse proxy** in front of `/api/v1/webhook/{flow_id}` to verify Photon's signature headers before forwarding requests to Langflow.
 - **Public HTTPS required**: Photon rejects non-HTTPS destination URLs (`422 VALIDATION_FAILED`) and blocks private/loopback addresses on delivery. Local development requires a public HTTPS tunnel (such as `cloudflared`).
 - **Early `202 Accepted` return**: Langflow's webhook endpoint immediately responds `202 Accepted` and executes the flow asynchronously in a background task. If the flow fails after acceptance (for example due to an upstream LLM error or invalid Photon key), Photon considers the webhook delivered and will **not** retry it.
 - **`403` non-retry on key rotation**: If the Langflow API key in the webhook URL is revoked or invalid, Langflow responds with `403`, which Photon treats as a non-retryable client error. When rotating keys, create the new key and update the Photon webhook destination URL *before* revoking the old key.
@@ -159,7 +159,7 @@ For inbound image or attachment processing (e.g. vision), wire **Photon: Message
 
 - **Telegram**: Photon does not support proactive `create_or_get_user` or `create_or_get_space` on Telegram (`OPERATION_UNAVAILABLE`). Wait for the contact to message your Telegram bot first, then send using the existing `Space` ID (from `list_spaces` or `message.received`).
 - **Shared lines**: On shared iMessage/WhatsApp lines, the recipient must message the line first before outbound sends are allowed (`SHARED_LINE_INBOUND_REQUIRED` / `SPACE_NOT_SENDABLE`).
-- **`list_messages` query modes**: When querying by `space_id` without `resource_id` (or with `perspective_user_id`), Photon runs in user-perspective mode and does not allow combining `platform`, time bounds (`created_since`, `created_before`, `updated_since`, `updated_before`), or `order_by="updated_at"`. Pass `resource_id` when combining `space_id` with platform/time filters or `exclude_content_types`.
+- **`list_messages` query modes**: When querying by `space_id` without `resource_id` (or with `perspective_user_id`), Photon runs in user-perspective mode and does not allow combining `platform`, time bounds (`created_since`, `created_before`, `updated_since`, `updated_before`), or `order_by="updated_at"`. `perspective_user_id` and `resource_id` are mutually exclusive—to combine `space_id` with platform/time filters or `exclude_content_types`, remove `perspective_user_id` and pass `resource_id` instead.
 
 ## Development
 

@@ -6,8 +6,13 @@ from lfx.io import DropdownInput, IntInput, MessageTextInput, Output
 from lfx.schema.data import Data
 from photon_api.rpc_generated import ListSpacesInput
 
-from lfx_photon._base import PLATFORMS, PhotonComponent
+from lfx_photon._base import PLATFORMS, PhotonComponent, unwrap_secret
 from lfx_photon._queries import build_spaces_query
+
+
+def _unset_sentinel(value: object, sentinel: str) -> str:
+    text = unwrap_secret(value)
+    return "" if text.lower() == sentinel else text
 
 
 class PhotonListSpacesComponent(PhotonComponent):
@@ -24,12 +29,12 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="platform",
             display_name="Platform",
-            options=[*PLATFORMS],
-            value="",
+            options=["all", *PLATFORMS],
+            value="all",
             combobox=True,
             required=False,
             tool_mode=True,
-            info="Optional platform filter. Leave empty for all platforms.",
+            info="Optional platform filter. Use 'all' (or omit) for all platforms.",
         ),
         MessageTextInput(
             name="participant_handle",
@@ -48,13 +53,13 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="message_direction",
             display_name="Message Direction",
-            options=["received", "sent"],
-            value="",
+            options=["all", "received", "sent"],
+            value="all",
             combobox=True,
             advanced=True,
             required=False,
             tool_mode=True,
-            info="Filter spaces by recent message direction: received or sent.",
+            info="Filter spaces by recent message direction: all, received, or sent.",
         ),
         MessageTextInput(
             name="message_resource_id",
@@ -123,24 +128,24 @@ class PhotonListSpacesComponent(PhotonComponent):
         DropdownInput(
             name="order",
             display_name="Order",
-            options=["desc", "asc"],
-            value="",
+            options=["default", "desc", "asc"],
+            value="default",
             combobox=True,
             advanced=True,
             required=False,
             tool_mode=True,
-            info="Sort order: desc or asc.",
+            info="Sort order: default, desc, or asc.",
         ),
         DropdownInput(
             name="order_by",
             display_name="Order By",
-            options=["updated_at", "created_at", "last_message_created_at"],
-            value="",
+            options=["default", "updated_at", "created_at", "last_message_created_at"],
+            value="default",
             combobox=True,
             advanced=True,
             required=False,
             tool_mode=True,
-            info="Sort field: updated_at, created_at, or last_message_created_at.",
+            info="Sort field: default, updated_at, created_at, or last_message_created_at.",
         ),
         IntInput(
             name="page_size",
@@ -169,10 +174,10 @@ class PhotonListSpacesComponent(PhotonComponent):
         raw_page_size = getattr(self, "page_size", None)
         page_size = int(raw_page_size) if isinstance(raw_page_size, int) and raw_page_size > 0 else None
         query = build_spaces_query(
-            platform=getattr(self, "platform", ""),
+            platform=_unset_sentinel(getattr(self, "platform", ""), "all"),
             participant_handle=getattr(self, "participant_handle", ""),
             participant_id=getattr(self, "participant_id", ""),
-            message_direction=getattr(self, "message_direction", ""),
+            message_direction=_unset_sentinel(getattr(self, "message_direction", ""), "all"),
             message_resource_id=getattr(self, "message_resource_id", ""),
             message_exclude_content_types=getattr(self, "message_exclude_content_types", ""),
             message_created_since=getattr(self, "message_created_since", ""),
@@ -181,8 +186,8 @@ class PhotonListSpacesComponent(PhotonComponent):
             created_before=getattr(self, "created_before", ""),
             updated_since=getattr(self, "updated_since", ""),
             updated_before=getattr(self, "updated_before", ""),
-            order=getattr(self, "order", ""),
-            order_by=getattr(self, "order_by", ""),
+            order=_unset_sentinel(getattr(self, "order", ""), "default"),
+            order_by=_unset_sentinel(getattr(self, "order_by", ""), "default"),
             page_size=page_size,
             page_token=getattr(self, "page_token", ""),
         )
