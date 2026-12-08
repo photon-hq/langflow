@@ -1,0 +1,74 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lfx-photon"
+version = "0.1.0"
+description = "Send, receive, and read messages on iMessage, SMS, WhatsApp, WhatsApp Business, email, and Telegram from Langflow through Photon."
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Photon" }]
+keywords = ["langflow", "lfx", "extension", "photon", "imessage", "sms", "whatsapp", "telegram"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+dependencies = [
+  "lfx>=1.13.0,<2.0.0",
+  "photonhq-api>=0.10.0,<0.11",
+]
+
+[project.urls]
+Homepage = "https://photon.codes"
+Repository = "https://github.com/photon-hq/langflow"
+Documentation = "https://photon.codes/docs/beta/api-reference"
+
+[project.entry-points."langflow.extensions"]
+lfx-photon = "lfx_photon"
+
+[dependency-groups]
+dev = [
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "pytest-asyncio==1.5.0",
+  "ruff==0.17.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lfx_photon"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/lfx_photon", "tests", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+files = ["src", "tests"]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["lfx.*", "langchain_core.*", "pandas.*"]
+ignore_missing_imports = true
