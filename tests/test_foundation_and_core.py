@@ -1144,6 +1144,14 @@ async def test_send_target_rejects_non_participant_from_and_reports_parent_retry
         await att_comp.photon_send_attachment()
     assert missing_id_exc.value.idempotency_key == "parent-att-key-2"
 
+    state.on("projects", "send_message", lambda _op, _p: (_ for _ in ()).throw(make_response_validation_error("{}")))
+    comp.space = "pho_spc_b"
+    comp.to = ""
+    comp.idempotency_key = "send-missing-id-key"
+    with pytest.raises(UnknownOutcomeError, match="send-missing-id-key") as send_missing_id_exc:
+        await comp.photon_send_message()
+    assert send_missing_id_exc.value.idempotency_key == "send-missing-id-key"
+
     state.on("projects", "send_message", lambda _op, _p: (_ for _ in ()).throw(make_response_validation_error("null")))
     with pytest.raises(UnknownOutcomeError, match="null-body-key") as null_exc:
         await call_project_operation_once(

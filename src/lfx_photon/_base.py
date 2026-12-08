@@ -281,7 +281,7 @@ async def call_project_operation_once(
     key: str | None = None,
     *,
     retry_key: str | None = None,
-    required_fields: Sequence[str] = (),
+    required_fields: Sequence[str] = ("id",),
     **request: Any,
 ) -> dict[str, Any]:
     """Run a keyed write operation with Idempotency-Key and append local idempotencyKey."""
@@ -745,7 +745,6 @@ async def resolve_send_target(
         CreateOrGetSpaceInput,
         key=space_key,
         retry_key=idempotency_key,
-        required_fields=("id",),
         body={"platform": platform, "participantIds": participants},
     )
     return str(space["id"]), str(sender["id"]), platform
@@ -856,7 +855,6 @@ async def upload_file_attachment(
         UploadAttachmentInput,
         key=idempotency_key,
         retry_key=retry_key,
-        required_fields=("id",),
         body=upload,
     )
 
