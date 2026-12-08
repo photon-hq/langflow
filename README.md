@@ -119,7 +119,7 @@ Toggle these on individually in the **Actions** panel when needed:
   - `Images` on **Photon: Send Message** and `File` on **Photon: Send Attachment** stay flow-authored (`tool_mode=False`).
   - **Photon: Fetch Attachment** keeps Tool Mode disabled so models cannot trigger arbitrary attachment downloads.
   - `set_chat_background` only accepts Photon's 24 built-in presets or `none`/`clear=True`.
-- **Default From**: Configure **Default From** on **Photon: Toolkit** to prefer an active project sending line when the model omits `sender_id`. When creating a Space (`create_or_get_space`) with contact IDs and no sending line, `Default From` (if on the requested platform) is added to the participants. For operations on an existing `Space`, `Default From` is used when it is a participant of that Space (or when `participantIds` is empty/missing); otherwise the operation uses the Space's own active agent line or auto-resolves from the project.
+- **Default From**: Configure **Default From** on **Photon: Toolkit** to prefer an active project sending line when the model omits `sender_id`. When creating a Space (`create_or_get_space`) with contact IDs and no sending line, `Default From` (if on the requested platform) is added to the participants. For operations on an existing `Space`, `Default From` is used when it is a participant of that Space (or when `participantIds` is empty/missing); otherwise the operation uses an active agent line that is a participant of that Space. If the Space has no such line, the operation returns an error and does not select a line from the project.
 
 ## Inbound webhook bot setup
 
