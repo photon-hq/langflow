@@ -34,6 +34,7 @@ from lfx_photon._base import (
     is_owned_active_agent,
     list_project_agent_users,
     resolve_project_id,
+    resolve_space_own_agent,
 )
 from lfx_photon.components.photon.fetch_attachment import PhotonFetchAttachmentComponent
 from lfx_photon.components.photon.send_attachment import PhotonSendAttachmentComponent
@@ -104,6 +105,7 @@ async def test_tool_mode_configuration_boundaries() -> None:
     assert "telegram_rich_message" not in {inp.name for inp in send_att.inputs}
     tools_att = await send_att.to_toolkit()
     assert len(tools_att) == 1
+    assert tools_att[0].name == "photon_send_attachment"
     assert "file" not in tools_att[0].args
 
     fetch_att = PhotonFetchAttachmentComponent()
@@ -416,11 +418,12 @@ async def test_update_build_config_pho_ask_and_graceful_errors(monkeypatch: pyte
     assert result["from_line"]["options"] == ["[imessage] +14155550100 (pho_usr_agent)"]
     assert result["space"]["options"] == ["[imessage] direct (pho_spc_1)"]
 
-    # pho_sk_ skips list_organizations without raising.
+    # pho_sk_ skips list_organizations and clears stale project options without raising.
     state.calls.clear()
     comp.project = "pho_prj_active"
     await comp.update_build_config(build_config, "pho_sk_proj", "api_key")
     assert all(c.operation != "list_organizations" for c in state.calls)
+    assert build_config["project"]["options"] == []
 
     # Auth / network errors never raise out of update_build_config.
     state.on(
@@ -512,7 +515,7 @@ async def test_idempotency_key_casing_and_error_formatting(monkeypatch: pytest.M
         )
     assert exc_info.value.idempotency_key == "idem-retry-1"
 
-    # ResponseValidationError falls back to raw JSON body.
+    # ResponseValidationError falls back to raw JSON body when valid JSON...
     state.on(
         "projects",
         "get_message",
@@ -522,6 +525,86 @@ async def test_idempotency_key_casing_and_error_formatting(monkeypatch: pytest.M
         "pho_sk_test", "pho_prj_1", "get_message", GetMessageInput, path={"messageId": "pho_msg_future"}
     )
     assert raw == {"id": "pho_msg_future"}
+
+    # ...and turns non-JSON ResponseValidationError (e.g. HTML 200) into UnknownOutcomeError preserving idempotencyKey.
+    state.on(
+        "projects",
+        "send_message",
+        lambda _op, _p: (_ for _ in ()).throw(make_response_validation_error("<html>502 gateway</html>")),
+    )
+    with pytest.raises(UnknownOutcomeError, match="idem-html-1") as html_exc:
+        await call_project_operation_once(
+            "pho_sk_test",
+            "pho_prj_1",
+            "send_message",
+            SendMessageInput,
+            key="idem-html-1",
+            body={
+                "spaceId": "pho_spc_1",
+                "senderId": "pho_usr_1",
+                "content": {"type": "text", "format": "plain", "text": "hello"},
+            },
+        )
+    assert html_exc.value.idempotency_key == "idem-html-1"
+
+
+@pytest.mark.asyncio
+async def test_resolve_space_own_agent_ignores_non_participant_preferred_from(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = patch_photon(monkeypatch)
+    state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_a"}, {"id": "res_b"}]})
+    state.on(
+        "projects",
+        "list_users",
+        lambda _op, _p: {
+            "items": [
+                {
+                    "id": "pho_usr_a",
+                    "kind": "agent",
+                    "platform": "imessage",
+                    "handle": "+14155550101",
+                    "details": {"resourceId": "res_a", "type": "dedicated"},
+                },
+                {
+                    "id": "pho_usr_b",
+                    "kind": "agent",
+                    "platform": "imessage",
+                    "handle": "+14155550102",
+                    "details": {"resourceId": "res_b", "type": "dedicated"},
+                },
+            ]
+        },
+    )
+    space = {
+        "id": "pho_spc_b",
+        "platform": "imessage",
+        "kind": "direct",
+        "participantIds": ["pho_usr_b", "pho_usr_customer"],
+    }
+
+    # Same-platform preferred_from NOT in participantIds must fall back to the space's own agent (pho_usr_b).
+    resolved = await resolve_space_own_agent(
+        "pho_sk_test",
+        "pho_prj_1",
+        space,
+        preferred_from="[imessage] +14155550101 (pho_usr_a)",
+    )
+    assert resolved["id"] == "pho_usr_b"
+
+    # Unresolvable/retired preferred_from handle also falls back cleanly instead of raising.
+    resolved_fallback = await resolve_space_own_agent(
+        "pho_sk_test",
+        "pho_prj_1",
+        space,
+        preferred_from="+19999999999",
+    )
+    assert resolved_fallback["id"] == "pho_usr_b"
+
+
+def test_require_api_key_rejects_unexpanded_default_placeholder() -> None:
+    comp = PhotonSendMessageComponent()
+    comp.api_key = "PHOTON_API_KEY"
+    with pytest.raises(ValueError, match="Photon API Key is required"):
+        comp.require_api_key()
 
 
 # ---------------------------------------------------------------------------
@@ -678,11 +761,30 @@ async def test_send_message_telegram_rules_and_email_options(monkeypatch: pytest
     assert group_send.dumped["body"]["telegram"] == {"sendAs": "file"}
 
     # 3. Telegram From + To raises actionable error.
+    state.on(
+        "projects",
+        "get_user",
+        lambda _op, _p: {
+            "id": "pho_usr_tg",
+            "kind": "agent",
+            "platform": "telegram",
+            "handle": "my_bot",
+            "details": {"resourceId": "res_tg"},
+        },
+    )
     comp.space = ""
     comp.from_line = "[telegram] my_bot (pho_usr_tg)"
     comp.to = "someone"
     comp.images = []
     with pytest.raises(ValueError, match="Telegram does not support creating new conversations"):
+        await comp.photon_send_message()
+
+    # 4. Whitespace-only text with no images is rejected.
+    comp.space = "pho_spc_tg"
+    comp.from_line = ""
+    comp.to = ""
+    comp.text = "   \n  "
+    with pytest.raises(ValueError, match="Text is required"):
         await comp.photon_send_message()
 
 
@@ -805,7 +907,7 @@ async def test_send_attachment_regular_and_voice(monkeypatch: pytest.MonkeyPatch
     comp.telegram_send_as = "file"
     comp.idempotency_key = "att-key-1"
 
-    out = await comp.send_attachment()
+    out = await comp.photon_send_attachment()
     assert out.data["idempotencyKey"] == "att-key-1"
     send_call = next(c for c in state.calls if c.operation == "send_message")
     assert send_call.dumped["body"]["content"] == {
@@ -821,7 +923,7 @@ async def test_send_attachment_regular_and_voice(monkeypatch: pytest.MonkeyPatch
     audio.write_bytes(b"OggSfake")
     comp.file = str(audio)
     comp.send_as_voice = True
-    await comp.send_attachment()
+    await comp.photon_send_attachment()
 
     voice_call = next(c for c in state.calls if c.operation == "send_message")
     assert voice_call.dumped["body"]["content"] == {"type": "voice", "attachmentId": "pho_att_doc"}
@@ -877,11 +979,21 @@ async def test_fetch_attachment_storage_and_temp_fallback(monkeypatch: pytest.Mo
     assert file_msg.files == [att_data.data["file_path"]]
     assert file_msg.session_id == "pho_spc_123"
 
-    # 2. Standalone lfx fallback (no storage service) writes to temp directory.
+    # 2. Standalone lfx fallback (no storage service) writes to temp directory & strips MIME parameters.
     monkeypatch.setattr("lfx_photon.components.photon.fetch_attachment.get_storage_service", lambda: None)
+    state.on(
+        "projects",
+        "get_attachment",
+        lambda _op, _p: {
+            "id": "pho_att_voice",
+            "filename": "note.ogg",
+            "contentType": "audio/ogg; codecs=opus",
+            "sizeBytes": 4,
+        },
+    )
     comp._vertex = None
     standalone_data = await comp.fetch_attachment()
     saved = Path(standalone_data.data["file_path"])
     assert saved.is_file()
-    assert saved.name == "pho_att_1.png"
+    assert saved.name in {"pho_att_voice.ogg", "pho_att_voice.oga"}
     assert saved.read_bytes() == b"PNG!"

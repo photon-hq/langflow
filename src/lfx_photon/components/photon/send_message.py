@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
-from lfx.io import DropdownInput, HandleInput, MessageTextInput, MultilineInput, Output
+from lfx.io import DropdownInput, FileInput, MessageTextInput, MultilineInput, Output
 from lfx.schema.data import Data
 from photon_api.rpc_generated import SendMessageInput
 
@@ -16,6 +16,7 @@ from lfx_photon._base import (
     call_project_operation_once,
     derive_sub_key,
     extract_file_paths,
+    extract_text,
     read_langflow_file,
     resolve_send_target,
     unwrap_secret,
@@ -89,14 +90,15 @@ class PhotonSendMessageComponent(PhotonComponent):
             tool_mode=True,
             info="Message text in the selected format. Optional when sending images.",
         ),
-        HandleInput(
+        FileInput(
             name="images",
             display_name="Images",
             input_types=["Message", "Data", "JSON"],
             is_list=True,
             required=False,
+            tool_mode=False,
             info=(
-                "Optional image files from upstream nodes (for example Chat Input or Fetch Attachment). "
+                "Optional image files (uploaded in the node or wired from Chat Input / Fetch Attachment). "
                 "Flow-authored only; never exposed as an LLM tool argument."
             ),
         ),
@@ -186,9 +188,10 @@ class PhotonSendMessageComponent(PhotonComponent):
         api_key = self.require_api_key()
         project_id = await self.require_project_id()
 
-        text = str(self.text) if self.text is not None else ""
+        text = extract_text(getattr(self, "text", None))
+        has_text = bool(text.strip())
         image_paths = extract_file_paths(getattr(self, "images", None))
-        if not text and not image_paths:
+        if not has_text and not image_paths:
             raise ValueError("Text is required unless Images are provided.")
 
         text_format = unwrap_secret(getattr(self, "text_format", "plain")) or "plain"
@@ -206,7 +209,7 @@ class PhotonSendMessageComponent(PhotonComponent):
         )
 
         parts: list[dict[str, Any]] = []
-        if text:
+        if has_text:
             parts.append({"type": "text", "format": text_format, "text": text})
         for index, path in enumerate(image_paths):
             file_bytes = await read_langflow_file(path)

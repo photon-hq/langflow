@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import tempfile
 from pathlib import Path
@@ -73,8 +74,11 @@ class PhotonFetchAttachmentComponent(PhotonComponent):
             raise ValueError(f"Unexpected attachment payload for {attachment_id}.")
 
         safe_id = Path(str(attachment.get("id") or attachment_id)).name
-        content_type = str(attachment.get("contentType") or "")
-        ext = mimetypes.guess_extension(content_type) or ""
+        if not safe_id or safe_id in {".", ".."}:
+            raise ValueError(f"Unsafe attachment id {attachment.get('id')!r}.")
+        raw_content_type = str(attachment.get("contentType") or "")
+        mime_type = raw_content_type.split(";", 1)[0].strip().lower()
+        ext = mimetypes.guess_extension(mime_type) or ""
         file_name = f"{safe_id}{ext}"
         saved_path = await self._save_file(file_name, content)
         return Data(data={**attachment, "file_path": saved_path})
@@ -96,7 +100,7 @@ class PhotonFetchAttachmentComponent(PhotonComponent):
         flow_id = getattr(graph, "flow_id", None) if graph is not None else None
         if not callable(save_file) or not flow_id:
             target = Path(tempfile.mkdtemp(prefix="lfx-photon-")) / file_name
-            target.write_bytes(data)
+            await asyncio.to_thread(target.write_bytes, data)
             return str(target)
         folder = _flow_storage_folder(str(flow_id))
         await save_file(flow_id=folder, file_name=file_name, data=data)

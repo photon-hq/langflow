@@ -15,6 +15,7 @@ from lfx_photon._base import (
     call_project_operation_once,
     derive_sub_key,
     extract_file_paths,
+    extract_text,
     read_langflow_file,
     resolve_send_target,
     unwrap_secret,
@@ -168,10 +169,10 @@ class PhotonSendAttachmentComponent(PhotonComponent):
     ]
 
     outputs = [
-        Output(display_name="Message", name="message", method="send_attachment"),
+        Output(display_name="Message", name="message", method="photon_send_attachment"),
     ]
 
-    async def send_attachment(self) -> Data:
+    async def photon_send_attachment(self) -> Data:
         api_key = self.require_api_key()
         project_id = await self.require_project_id()
 
@@ -208,7 +209,7 @@ class PhotonSendAttachmentComponent(PhotonComponent):
             content = {"type": "voice", "attachmentId": attachment["id"]}
         else:
             content = {"type": "attachment", "attachmentId": attachment["id"]}
-            caption = str(self.caption) if getattr(self, "caption", None) is not None else ""
+            caption = extract_text(getattr(self, "caption", None))
             if caption.strip():
                 content["metadata"] = {"caption": {"format": "plain", "text": caption}}
 

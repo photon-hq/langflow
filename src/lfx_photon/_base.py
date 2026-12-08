@@ -44,6 +44,8 @@ from photon_api.rpc_generated import (
 )
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from lfx_photon import __version__
+
 PLATFORMS: list[str] = ["imessage", "sms", "whatsapp", "whatsapp_business", "email", "telegram"]
 TEXT_FORMATS: list[str] = ["plain", "markdown", "html"]
 
@@ -98,6 +100,17 @@ def api_base_url() -> str:
     """Return the Photon API base URL, overridden only via server env PHOTON_API_URL."""
     override = (os.getenv(API_URL_ENV_VAR) or "").strip()
     return override.rstrip("/") if override else DEFAULT_API_URL
+
+
+def extract_text(value: Any) -> str:
+    """Extract raw text from a Message, Data, or string without stripping internal formatting."""
+    if value is None:
+        return ""
+    if isinstance(value, Message):
+        return str(value.text or "")
+    if isinstance(value, Data) and isinstance(value.data, Mapping):
+        return str(value.data.get(value.text_key) or "")
+    return str(value)
 
 
 def unwrap_secret(value: Any) -> str:
@@ -201,10 +214,11 @@ def _dump_model(result: Any) -> Any:
 
 
 def new_photon_client(api_key: str) -> AsyncPhoton:
-    """Create an AsyncPhoton client configured with PHOTON_API_URL and Bearer auth."""
+    """Create an AsyncPhoton client configured with PHOTON_API_URL, Bearer auth, and user-agent."""
     return AsyncPhoton(
         base_url=api_base_url(),
         headers={"Authorization": f"Bearer {api_key}"},
+        user_agent=f"lfx-photon/{__version__}",
     )
 
 
@@ -226,7 +240,10 @@ async def _run_sdk_call(coro: Any) -> Any:
     except TransportError:
         raise UnknownOutcomeError(f"Cannot reach Photon at {api_base_url()}, or the request timed out.") from None
     except ResponseValidationError as error:
-        return json.loads(error.raw_body)
+        try:
+            return json.loads(error.raw_body)
+        except (ValueError, TypeError):
+            raise UnknownOutcomeError(f"Photon API returned an unreadable HTTP {error.status} response.") from None
     return _dump_model(result)
 
 
@@ -235,6 +252,8 @@ async def call_project_operation(
     project_id: str,
     operation: str,
     input_type: type[BaseModel],
+    *,
+    client: AsyncPhoton | None = None,
     **request: Any,
 ) -> Any:
     """Run one project-level Photon operation and return raw JSON (lowerCamelCase) or bytes."""
@@ -245,6 +264,8 @@ async def call_project_operation(
     except ValidationError as error:
         fields = "; ".join(f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}" for issue in error.errors())
         raise ValueError(f"Invalid input for Photon: {fields}.") from None
+    if client is not None:
+        return await _run_sdk_call(getattr(client.projects, operation)(payload))
     async with new_photon_client(api_key) as photon:
         return await _run_sdk_call(getattr(photon.projects, operation)(payload))
 
@@ -325,7 +346,12 @@ def is_owned_active_agent(
     return True
 
 
-async def list_active_resource_ids(api_key: str, project_id: str) -> set[str] | None:
+async def list_active_resource_ids(
+    api_key: str,
+    project_id: str,
+    *,
+    client: AsyncPhoton | None = None,
+) -> set[str] | None:
     """Paginate platforms.listResources(state='active') across all pages.
 
     Degrades gracefully to ``None`` when the API key lacks ``platforms:read`` (403)
@@ -334,7 +360,9 @@ async def list_active_resource_ids(api_key: str, project_id: str) -> set[str] | 
     active_ids: set[str] = set()
     page_token: str | None = None
     seen_tokens: set[str] = set()
-    async with new_photon_client(api_key) as photon:
+
+    async def _scan(photon: AsyncPhoton) -> set[str] | None:
+        nonlocal page_token
         for _ in range(MAX_PAGINATION_PAGES):
             query: dict[str, Any] = {"state": "active", "pageSize": RESOURCE_PAGE_SIZE}
             if page_token:
@@ -358,34 +386,53 @@ async def list_active_resource_ids(api_key: str, project_id: str) -> set[str] | 
                 break
             seen_tokens.add(next_token)
             page_token = next_token
-    return active_ids
+        return active_ids
+
+    if client is not None:
+        return await _scan(client)
+    async with new_photon_client(api_key) as photon:
+        return await _scan(photon)
 
 
-async def list_project_agent_users(api_key: str, project_id: str) -> list[dict[str, Any]]:
+async def list_project_agent_users(
+    api_key: str,
+    project_id: str,
+    *,
+    client: AsyncPhoton | None = None,
+) -> list[dict[str, Any]]:
     """Scan up to 5 pages (500 users) of listUsers and return owned active agent lines."""
-    raw_agents: list[dict[str, Any]] = []
-    page_token: str | None = None
-    seen_tokens: set[str] = set()
-    for _ in range(MAX_USER_PAGES):
-        query: dict[str, Any] = {"pageSize": USER_PAGE_SIZE}
-        if page_token:
-            query["pageToken"] = page_token
-        page = await call_project_operation(api_key, project_id, "list_users", ListUsersInput, query=query)
-        items = page.get("items") if isinstance(page, Mapping) else None
-        if isinstance(items, list):
-            for user in items:
-                if isinstance(user, dict) and user.get("kind") == "agent":
-                    raw_agents.append(user)
-        next_token = page.get("nextPageToken") if isinstance(page, Mapping) else None
-        if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
-            break
-        seen_tokens.add(next_token)
-        page_token = next_token
 
-    if not raw_agents:
-        return []
-    active_resource_ids = await list_active_resource_ids(api_key, project_id)
-    return [user for user in raw_agents if is_owned_active_agent(user, active_resource_ids)]
+    async def _collect(photon: AsyncPhoton) -> list[dict[str, Any]]:
+        raw_agents: list[dict[str, Any]] = []
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        for _ in range(MAX_USER_PAGES):
+            query: dict[str, Any] = {"pageSize": USER_PAGE_SIZE}
+            if page_token:
+                query["pageToken"] = page_token
+            page = await call_project_operation(
+                api_key, project_id, "list_users", ListUsersInput, client=photon, query=query
+            )
+            items = page.get("items") if isinstance(page, Mapping) else None
+            if isinstance(items, list):
+                for user in items:
+                    if isinstance(user, dict) and user.get("kind") == "agent":
+                        raw_agents.append(user)
+            next_token = page.get("nextPageToken") if isinstance(page, Mapping) else None
+            if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            page_token = next_token
+
+        if not raw_agents:
+            return []
+        active_resource_ids = await list_active_resource_ids(api_key, project_id, client=photon)
+        return [user for user in raw_agents if is_owned_active_agent(user, active_resource_ids)]
+
+    if client is not None:
+        return await _collect(client)
+    async with new_photon_client(api_key) as photon:
+        return await _collect(photon)
 
 
 async def list_account_projects(api_key: str) -> list[dict[str, Any]]:
@@ -445,24 +492,36 @@ def _is_dedicated_agent(user: Mapping[str, Any]) -> bool:
     return isinstance(details, Mapping) and details.get("type") == "dedicated"
 
 
-async def resolve_from_agent(api_key: str, project_id: str, raw_from: Any) -> dict[str, Any]:
+async def resolve_from_agent(
+    api_key: str,
+    project_id: str,
+    raw_from: Any,
+    *,
+    agents: Sequence[dict[str, Any]] | None = None,
+    client: AsyncPhoton | None = None,
+) -> dict[str, Any]:
     """Resolve a From field value (combobox label, pho_usr_..., or handle) to an agent user dict."""
     extracted = extract_prefixed_id(raw_from, "pho_usr_")
     if not extracted:
         raise ValueError("From line is required.")
-    agents = await list_project_agent_users(api_key, project_id)
     if extracted.startswith("pho_usr_"):
-        for agent in agents:
-            if agent.get("id") == extracted:
-                return agent
-        # Fallback for projects with >500 users: fetch directly by ID.
-        user = await call_project_operation(api_key, project_id, "get_user", GetUserInput, path={"userId": extracted})
+        if agents is not None:
+            for agent in agents:
+                if agent.get("id") == extracted:
+                    return agent
+        # Fast direct lookup by ID (1 RPC instead of scanning listUsers + listResources).
+        user = await call_project_operation(
+            api_key, project_id, "get_user", GetUserInput, client=client, path={"userId": extracted}
+        )
         if not isinstance(user, dict):
             raise ValueError(f"Could not resolve Photon sender {extracted}.")
         return user
 
+    candidate_agents = (
+        list(agents) if agents is not None else await list_project_agent_users(api_key, project_id, client=client)
+    )
     lowered = extracted.lower()
-    matches = [agent for agent in agents if str(agent.get("handle") or "").strip().lower() == lowered]
+    matches = [agent for agent in candidate_agents if str(agent.get("handle") or "").strip().lower() == lowered]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
@@ -485,8 +544,9 @@ async def resolve_space_own_agent(
     """Resolve the project's own active agent line for an existing space.
 
     Shared by Send Message, Send Attachment, List Messages, and Photon: Toolkit.
+    Only returns ``preferred_from`` when it is a participant of ``space`` (or when
+    ``participantIds`` is unavailable); otherwise falls back to the space's own active agent.
     """
-    space_platform = str(space.get("platform") or "")
     raw_participants = space.get("participantIds")
     participant_ids = (
         [str(pid) for pid in raw_participants if isinstance(pid, str) and pid]
@@ -495,26 +555,40 @@ async def resolve_space_own_agent(
     )
     participant_set = set(participant_ids)
 
-    if unwrap_secret(preferred_from):
-        agent = await resolve_from_agent(api_key, project_id, preferred_from)
-        if not participant_set or agent.get("id") in participant_set:
-            return agent
-        # If the preferred_from is on a different platform than the space, auto-resolve from the space instead.
-        if space_platform and agent.get("platform") == space_platform:
-            return agent
+    async with new_photon_client(api_key) as photon:
+        agents: list[dict[str, Any]] | None = None
+        if unwrap_secret(preferred_from):
+            extracted = extract_prefixed_id(preferred_from, "pho_usr_")
+            # Fast-path: when preferred_from is a pho_usr_... ID already outside participant_set, skip get_user.
+            if not (extracted.startswith("pho_usr_") and participant_set and extracted not in participant_set):
+                if not extracted.startswith("pho_usr_"):
+                    agents = await list_project_agent_users(api_key, project_id, client=photon)
+                try:
+                    preferred_agent = await resolve_from_agent(
+                        api_key, project_id, preferred_from, agents=agents, client=photon
+                    )
+                except ValueError:
+                    preferred_agent = None
+                if preferred_agent is not None and (
+                    not participant_set or preferred_agent.get("id") in participant_set
+                ):
+                    return preferred_agent
 
-    agents = await list_project_agent_users(api_key, project_id)
-    in_space = [agent for agent in agents if agent.get("id") in participant_set]
-    if not in_space and participant_ids:
-        # Fallback when the project has >500 users and the space's agent wasn't in the first 500.
-        active_resource_ids = await list_active_resource_ids(api_key, project_id)
-        for pid in participant_ids[:20]:
-            try:
-                user = await call_project_operation(api_key, project_id, "get_user", GetUserInput, path={"userId": pid})
-            except PhotonAPIError:
-                continue
-            if isinstance(user, dict) and is_owned_active_agent(user, active_resource_ids):
-                in_space.append(user)
+        if agents is None:
+            agents = await list_project_agent_users(api_key, project_id, client=photon)
+        in_space = [agent for agent in agents if agent.get("id") in participant_set]
+        if not in_space and participant_ids:
+            # Fallback when the project has >500 users and the space's agent wasn't in the first 500.
+            active_resource_ids = await list_active_resource_ids(api_key, project_id, client=photon)
+            for pid in participant_ids[:20]:
+                try:
+                    user = await call_project_operation(
+                        api_key, project_id, "get_user", GetUserInput, client=photon, path={"userId": pid}
+                    )
+                except PhotonAPIError:
+                    continue
+                if isinstance(user, dict) and is_owned_active_agent(user, active_resource_ids):
+                    in_space.append(user)
 
     if len(in_space) == 1:
         return in_space[0]
@@ -814,8 +888,10 @@ class PhotonComponent(Component):
 
     def require_api_key(self) -> str:
         key = unwrap_secret(getattr(self, "api_key", ""))
-        if not key:
-            raise ValueError("Photon API Key is required. Configure PHOTON_API_KEY or enter a key.")
+        if not key or key == DEFAULT_API_KEY_VAR:
+            raise ValueError(
+                "Photon API Key is required. Configure the PHOTON_API_KEY Credential Variable or enter a key."
+            )
         return key
 
     async def require_project_id(self) -> str:
@@ -901,12 +977,15 @@ class PhotonComponent(Component):
         if not api_key or not api_key.startswith(("pho_sk_", "pho_ask_")):
             return build_config
 
-        if "project" in build_config and field_name in {"api_key", "project"} and api_key.startswith("pho_ask_"):
-            try:
-                projects = await list_account_projects(api_key)
-                build_config["project"]["options"] = [format_project_option(p) for p in projects]
-            except Exception:
-                pass
+        if "project" in build_config and field_name in {"api_key", "project"}:
+            if api_key.startswith("pho_ask_"):
+                try:
+                    projects = await list_account_projects(api_key)
+                    build_config["project"]["options"] = [format_project_option(p) for p in projects]
+                except Exception:
+                    pass
+            elif api_key.startswith("pho_sk_"):
+                build_config["project"]["options"] = []
 
         try:
             project_id = await self._resolve_build_config_project_id(build_config, field_value, field_name)

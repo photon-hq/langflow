@@ -29,7 +29,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - name: Check the tag matches the package version
+      - name: Check the tag matches the package, manifest, and module versions
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -38,6 +38,16 @@ jobs:
             echo "::error::Release tag $TAG does not match pyproject.toml version $version (expected v$version)"
             exit 1
           fi
+          python3 -c '
+          import json, pathlib, re
+          expected = "'"$version"'"
+          manifest = json.loads(pathlib.Path("src/lfx_photon/extension.json").read_text())["version"]
+          init_text = pathlib.Path("src/lfx_photon/__init__.py").read_text()
+          match = re.search(r"__version__\s*=\s*\"([^\"]+)\"", init_text)
+          mod_ver = match.group(1) if match else ""
+          assert manifest == expected, f"extension.json version {manifest!r} != {expected!r}"
+          assert mod_ver == expected, f"__init__.py version {mod_ver!r} != {expected!r}"
+          '
       - run: uv build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
