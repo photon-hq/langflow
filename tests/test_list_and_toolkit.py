@@ -799,3 +799,75 @@ async def test_toolkit_remaining_read_and_count_tools(monkeypatch: pytest.Monkey
     )
     assert [item["id"] for item in page["items"]] == ["m1", "m3"]
     assert page["nextPageToken"] == "tok_next"
+
+
+@pytest.mark.asyncio
+async def test_tool_mode_schemas_have_non_empty_enums_and_valid_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strict tool-calling models (e.g. Gemini) reject empty strings in JSON Schema enums,
+    and sentinel options ('all' / 'default') let UI users clear filters cleanly."""
+    from lfx_photon.components.photon.send_attachment import PhotonSendAttachmentComponent
+    from lfx_photon.components.photon.send_message import PhotonSendMessageComponent
+
+    def _assert_clean_schema(tool_name: str, schema: dict[str, Any]) -> None:
+        for prop_name, prop in (schema.get("properties") or {}).items():
+            enum_vals = prop.get("enum")
+            if isinstance(enum_vals, list):
+                assert "" not in enum_vals, f"{tool_name}.{prop_name} enum contains empty string"
+                if "default" in prop and prop["default"] is not None:
+                    assert prop["default"] in enum_vals, (
+                        f"{tool_name}.{prop_name} default {prop['default']!r} not in enum"
+                    )
+            for branch in prop.get("anyOf") or ():
+                b_enum = branch.get("enum")
+                if isinstance(b_enum, list):
+                    assert "" not in b_enum, f"{tool_name}.{prop_name} anyOf enum contains empty string"
+
+    for comp_cls in (
+        PhotonSendMessageComponent,
+        PhotonSendAttachmentComponent,
+        PhotonListMessagesComponent,
+        PhotonListSpacesComponent,
+    ):
+        comp = comp_cls()
+        comp.tool_mode = True
+        for tool in await comp.to_toolkit():
+            args_schema = getattr(tool, "args_schema", None)
+            if args_schema is not None:
+                _assert_clean_schema(tool.name, args_schema.model_json_schema())
+
+    tk = PhotonToolkitComponent()
+    for tool in await tk._get_tools():
+        args_schema = getattr(tool, "args_schema", None)
+        if args_schema is not None:
+            _assert_clean_schema(tool.name, args_schema.model_json_schema())
+
+    # Verify 'all' and 'default' sentinels map to unfiltered queries in both list components.
+    state = patch_photon(monkeypatch)
+    captured: list[dict[str, Any]] = []
+
+    def _record(_op: str, payload: Any) -> dict[str, Any]:
+        captured.append(payload.query.model_dump(exclude_none=True, by_alias=True))
+        return {"items": []}
+
+    state.on("projects", "list_messages", _record)
+    state.on("projects", "list_spaces", _record)
+
+    lm = PhotonListMessagesComponent()
+    lm.api_key = "pho_sk_test"
+    lm.project = "pho_prj_1"
+    lm.platform = "all"
+    lm.direction = "all"
+    lm.order = "default"
+    lm.order_by = "default"
+    await lm.photon_list_messages()
+
+    ls = PhotonListSpacesComponent()
+    ls.api_key = "pho_sk_test"
+    ls.project = "pho_prj_1"
+    ls.platform = "all"
+    ls.message_direction = "all"
+    ls.order = "default"
+    ls.order_by = "default"
+    await ls.photon_list_spaces()
+
+    assert captured == [{"pageSize": 50}, {"pageSize": 50}]

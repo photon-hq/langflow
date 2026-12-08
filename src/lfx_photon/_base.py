@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from lfx.custom.custom_component.component import Component
+from lfx.custom import Component
 from lfx.io import DropdownInput, SecretStrInput
 from lfx.schema.data import Data
 from lfx.schema.image import get_files
