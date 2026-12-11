@@ -833,7 +833,10 @@ async def test_tool_mode_schemas_have_non_empty_enums_and_valid_defaults(monkeyp
         for tool in await comp.to_toolkit():
             args_schema = getattr(tool, "args_schema", None)
             if args_schema is not None:
-                _assert_clean_schema(tool.name, args_schema.model_json_schema())
+                schema = args_schema.model_json_schema()
+                assert "project" not in (schema.get("properties") or {}), f"{tool.name} leaked project into tool schema"
+                assert "api_key" not in (schema.get("properties") or {}), f"{tool.name} leaked api_key into tool schema"
+                _assert_clean_schema(tool.name, schema)
 
     tk = PhotonToolkitComponent()
     for tool in await tk._get_tools():

@@ -21,7 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from lfx.custom import Component
-from lfx.io import DropdownInput, SecretStrInput
+from lfx.io import SecretStrInput, StrInput
 from lfx.schema.data import Data
 from lfx.schema.image import get_files
 from lfx.schema.message import Message
@@ -35,8 +35,6 @@ from photon_api.rpc_generated import (
     CreateOrGetUserInput,
     GetSpaceInput,
     GetUserInput,
-    ListOrganizationsInput,
-    ListProjectsInput,
     ListResourcesInput,
     ListSpacesInput,
     ListUsersInput,
@@ -58,7 +56,6 @@ MAX_USER_PAGES = 5
 USER_PAGE_SIZE = 100
 RESOURCE_PAGE_SIZE = 200
 SPACE_DROPDOWN_PAGE_SIZE = 50
-PROJECT_PAGE_SIZE = 100
 MAX_PAGINATION_PAGES = 50
 
 # Write operations whose Photon 0.10.0 input models accept Idempotency-Key.
@@ -144,13 +141,6 @@ def extract_prefixed_id(value: Any, prefix: str) -> str:
     if match and match.group(1).startswith(prefix):
         return match.group(1)
     return text
-
-
-def format_project_option(project: Mapping[str, Any]) -> str:
-    """Format a Photon project for the Project combobox."""
-    project_id = str(project.get("projectId") or "").strip()
-    name = str(project.get("name") or project.get("slug") or "").strip()
-    return f"{name} ({project_id})" if name else project_id
 
 
 def format_from_option(user: Mapping[str, Any]) -> str:
@@ -469,41 +459,6 @@ async def list_project_agent_users(
     """Scan up to 5 pages (500 users) of listUsers and return owned active agent lines."""
     agents, _truncated = await _scan_project_agent_users(api_key, project_id, max_pages=MAX_USER_PAGES, client=client)
     return agents
-
-
-async def list_account_projects(api_key: str) -> list[dict[str, Any]]:
-    """List non-deleted projects across organizations for an account service key (pho_ask_)."""
-    projects: list[dict[str, Any]] = []
-    async with new_photon_client(api_key) as photon:
-        orgs_resp = await _run_sdk_call(photon.organizations.list_organizations(ListOrganizationsInput()))
-        orgs = orgs_resp.get("organizations") if isinstance(orgs_resp, Mapping) else None
-        if not isinstance(orgs, list):
-            return []
-        for org in orgs:
-            if not isinstance(org, Mapping):
-                continue
-            org_id = org.get("organizationId")
-            if not isinstance(org_id, str) or not org_id:
-                continue
-            page_token: str | None = None
-            seen_tokens: set[str] = set()
-            for _ in range(MAX_PAGINATION_PAGES):
-                query: dict[str, Any] = {"pageSize": PROJECT_PAGE_SIZE}
-                if page_token:
-                    query["pageToken"] = page_token
-                payload = ListProjectsInput.model_validate({"path": {"organizationId": org_id}, "query": query})
-                page = await _run_sdk_call(photon.organizations.projects.list(payload))
-                page_projects = page.get("projects") if isinstance(page, Mapping) else None
-                if isinstance(page_projects, list):
-                    for proj in page_projects:
-                        if isinstance(proj, dict) and not proj.get("deletedAt"):
-                            projects.append(proj)
-                next_token = page.get("nextPageToken") if isinstance(page, Mapping) else None
-                if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
-                    break
-                seen_tokens.add(next_token)
-                page_token = next_token
-    return projects
 
 
 async def list_recent_spaces(
@@ -866,30 +821,13 @@ async def upload_file_attachment(
     )
 
 
-async def resolve_project_id(component: Component, raw_project: Any = None) -> str:
-    """Resolve the Photon project ID with crash-safe 3-layer PHOTON_PROJECT_ID fallback.
-
-    1. Explicit ``project`` field (combobox label or pasted ``pho_prj_...``).
-    2. Langflow ``Component.get_variable("PHOTON_PROJECT_ID", "project", session)`` when
-       request_variables or a valid UUID ``user_id`` is available (unwrapping ``SecretStr``
-       if stored as a Credential variable).
-    3. Standalone ``lfx`` ``get_variable_service().get_variable("PHOTON_PROJECT_ID")``
-       (preserving request_scope / ``LANGFLOW_REQUEST_VARIABLES`` / ``x-langflow-global-var-*``).
-    4. Process environment ``safe_getenv("PHOTON_PROJECT_ID")`` when
-       ``not is_env_fallback_disabled()``.
-    """
-    explicit = extract_prefixed_id(
-        raw_project if raw_project is not None else getattr(component, "project", ""),
-        "pho_prj_",
-    )
-    if explicit:
-        return explicit
-
+async def _lookup_global_variable(component: Component, var_name: str, field_name: str) -> str:
+    """Resolve a Langflow Global Variable across DB, request_scope/VariableService, and env."""
     # Layer 1: Langflow DB / graph.context["request_variables"] via Component.get_variable.
     try:
         async with session_scope() as session:
-            val = await component.get_variable(DEFAULT_PROJECT_ID_VAR, "project", session)
-        resolved = extract_prefixed_id(val, "pho_prj_")
+            val = await component.get_variable(var_name, field_name, session)
+        resolved = unwrap_secret(val)
         if resolved:
             return resolved
     except (VariableNotFoundError, ValueError, TypeError, AttributeError, RuntimeError):
@@ -898,15 +836,16 @@ async def resolve_project_id(component: Component, raw_project: Any = None) -> s
     # Layer 2: Request-scoped variables & standalone lfx VariableService.
     active_request_vars = get_active_request_variables()
     if active_request_vars:
-        for key in (DEFAULT_PROJECT_ID_VAR, "x-langflow-global-var-photon-project-id"):
-            resolved = extract_prefixed_id(active_request_vars.get(key), "pho_prj_")
+        header_key = f"x-langflow-global-var-{var_name.lower().replace('_', '-')}"
+        for key in (var_name, header_key):
+            resolved = unwrap_secret(active_request_vars.get(key))
             if resolved:
                 return resolved
     variable_service = get_variable_service()
     if variable_service is not None:
         try:
-            svc_val = await variable_service.get_variable(DEFAULT_PROJECT_ID_VAR)
-            resolved = extract_prefixed_id(svc_val, "pho_prj_")
+            svc_val = await variable_service.get_variable(var_name)
+            resolved = unwrap_secret(svc_val)
             if resolved:
                 return resolved
         except (VariableNotFoundError, ValueError, TypeError, AttributeError):
@@ -914,12 +853,75 @@ async def resolve_project_id(component: Component, raw_project: Any = None) -> s
 
     # Layer 3: Process environment fallback (honoring no_env_fallback).
     if not is_env_fallback_disabled():
-        env_val = safe_getenv(DEFAULT_PROJECT_ID_VAR)
-        resolved = extract_prefixed_id(env_val, "pho_prj_")
+        env_val = safe_getenv(var_name)
+        resolved = unwrap_secret(env_val)
         if resolved:
             return resolved
 
     return ""
+
+
+async def resolve_project_id(
+    component: Component,
+    raw_project: Any = None,
+    *,
+    load_from_db: bool = False,
+) -> str:
+    """Resolve the Photon project ID with crash-safe 3-layer Global Variable fallback.
+
+    1. Explicit ``pho_prj_...`` ID (or legacy ``Name (pho_prj_...)`` label).
+    2. Global Variable lookup for ``project`` when ``load_from_db=True`` or when
+       ``project`` equals ``PHOTON_PROJECT_ID`` or is empty:
+       - Langflow ``Component.get_variable(var_name, "project", session)`` (unwrapping
+         ``SecretStr`` if stored as a Credential variable).
+       - Standalone ``lfx`` request_scope / ``get_variable_service().get_variable(var_name)``.
+       - Process environment ``safe_getenv(var_name)`` when ``not is_env_fallback_disabled()``.
+    """
+    candidate = unwrap_secret(raw_project if raw_project is not None else getattr(component, "project", ""))
+    if candidate:
+        extracted = extract_prefixed_id(candidate, "pho_prj_")
+        if extracted.startswith("pho_prj_"):
+            return extracted
+        if load_from_db or candidate == DEFAULT_PROJECT_ID_VAR:
+            resolved = await _lookup_global_variable(component, candidate, "project")
+            return extract_prefixed_id(resolved, "pho_prj_") if resolved else ""
+        return extracted
+
+    resolved = await _lookup_global_variable(component, DEFAULT_PROJECT_ID_VAR, "project")
+    return extract_prefixed_id(resolved, "pho_prj_") if resolved else ""
+
+
+def api_key_input() -> SecretStrInput:
+    """Return the shared Photon API Key input."""
+    return SecretStrInput(
+        name="api_key",
+        display_name="Photon API Key",
+        value=DEFAULT_API_KEY_VAR,
+        load_from_db=True,
+        real_time_refresh=True,
+        required=True,
+        info=(
+            "Photon project API key (pho_sk_...) or account service key (pho_ask_...). "
+            "Defaults to the Langflow Credential Variable PHOTON_API_KEY."
+        ),
+    )
+
+
+def project_input() -> StrInput:
+    """Return the shared Photon Project ID input backed by Global Variables."""
+    return StrInput(
+        name="project",
+        display_name="Project",
+        value=DEFAULT_PROJECT_ID_VAR,
+        load_from_db=True,
+        real_time_refresh=True,
+        required=False,
+        tool_mode=False,
+        info=(
+            "Photon project ID (pho_prj_...). Defaults to the Langflow Global Variable "
+            "PHOTON_PROJECT_ID; select any Global Variable or click × to paste a project ID."
+        ),
+    )
 
 
 class PhotonComponent(Component):
@@ -930,33 +932,8 @@ class PhotonComponent(Component):
 
     icon = "MessageCircle"
     inputs = [
-        SecretStrInput(
-            name="api_key",
-            display_name="Photon API Key",
-            value=DEFAULT_API_KEY_VAR,
-            load_from_db=True,
-            real_time_refresh=True,
-            required=True,
-            info=(
-                "Photon project API key (pho_sk_...) or account service key (pho_ask_...). "
-                "Defaults to the Langflow Credential Variable PHOTON_API_KEY."
-            ),
-        ),
-        DropdownInput(
-            name="project",
-            display_name="Project",
-            value="",
-            options=[],
-            combobox=True,
-            refresh_button=True,
-            real_time_refresh=True,
-            required=False,
-            info=(
-                "Select a project (for pho_ask_ keys), paste a project ID (pho_prj_...), "
-                "or leave empty to read PHOTON_PROJECT_ID from Langflow Global Variables "
-                "or the server environment."
-            ),
-        ),
+        api_key_input(),
+        project_input(),
     ]
 
     def require_api_key(self) -> str:
@@ -971,8 +948,8 @@ class PhotonComponent(Component):
         project_id = await resolve_project_id(self)
         if not project_id:
             raise ValueError(
-                "Photon Project ID is required. Select a project, paste a pho_prj_... ID, "
-                "or set the PHOTON_PROJECT_ID Global Variable / environment variable."
+                "Photon Project ID is required. Configure the PHOTON_PROJECT_ID Global Variable "
+                "or enter a pho_prj_... project ID."
             )
         return project_id
 
@@ -995,45 +972,36 @@ class PhotonComponent(Component):
     async def _resolve_build_config_api_key(
         self, build_config: dict[str, Any], field_value: Any, field_name: str | None
     ) -> str:
+        api_key_field = build_config.get("api_key")
         if field_name == "api_key":
             candidate = unwrap_secret(field_value)
         else:
             candidate = unwrap_secret(getattr(self, "api_key", "")) or unwrap_secret(
-                build_config.get("api_key", {}).get("value")
+                api_key_field.get("value") if isinstance(api_key_field, Mapping) else ""
             )
         if candidate.startswith(("pho_sk_", "pho_ask_")):
             return candidate
-        if candidate and build_config.get("api_key", {}).get("load_from_db"):
-            try:
-                async with session_scope() as session:
-                    resolved = unwrap_secret(await self.get_variable(candidate, "api_key", session))
-                if resolved:
-                    return resolved
-            except (VariableNotFoundError, ValueError, TypeError, AttributeError, RuntimeError):
-                pass
-            variable_service = get_variable_service()
-            if variable_service is not None:
-                try:
-                    resolved = unwrap_secret(await variable_service.get_variable(candidate))
-                    if resolved:
-                        return resolved
-                except (VariableNotFoundError, ValueError, TypeError, AttributeError):
-                    pass
-            if not is_env_fallback_disabled():
-                resolved = unwrap_secret(safe_getenv(candidate))
-                if resolved:
-                    return resolved
+        load_from_db = bool(api_key_field.get("load_from_db")) if isinstance(api_key_field, Mapping) else False
+        if candidate and (load_from_db or candidate == DEFAULT_API_KEY_VAR):
+            resolved = await _lookup_global_variable(self, candidate, "api_key")
+            if resolved:
+                return resolved
         return candidate
 
     async def _resolve_build_config_project_id(
         self, build_config: dict[str, Any], field_value: Any, field_name: str | None
     ) -> str:
+        project_field = build_config.get("project")
         raw_project = (
             field_value
             if field_name == "project"
-            else (getattr(self, "project", "") or build_config.get("project", {}).get("value", ""))
+            else (
+                getattr(self, "project", "")
+                or (project_field.get("value", "") if isinstance(project_field, Mapping) else "")
+            )
         )
-        return await resolve_project_id(self, raw_project=raw_project)
+        load_from_db = bool(project_field.get("load_from_db")) if isinstance(project_field, Mapping) else False
+        return await resolve_project_id(self, raw_project=raw_project, load_from_db=load_from_db)
 
     async def update_build_config(
         self,
@@ -1041,15 +1009,14 @@ class PhotonComponent(Component):
         field_value: Any,
         field_name: str | None = None,
     ) -> dict[str, Any]:
-        """Refresh Project, From, and Space comboboxes gracefully without blocking editing."""
-        if field_name == "api_key":
-            for dependent in ("project", "from_line", "space"):
-                if dependent in build_config:
-                    build_config[dependent]["options"] = []
-        elif field_name == "project":
+        """Refresh From and Space comboboxes gracefully without blocking editing."""
+        if field_name in {"api_key", "project"}:
             for dependent in ("from_line", "space"):
                 if dependent in build_config:
                     build_config[dependent]["options"] = []
+
+        if "from_line" not in build_config and "space" not in build_config:
+            return build_config
 
         try:
             api_key = await self._resolve_build_config_api_key(build_config, field_value, field_name)
@@ -1058,16 +1025,6 @@ class PhotonComponent(Component):
 
         if not api_key or not api_key.startswith(("pho_sk_", "pho_ask_")):
             return build_config
-
-        if "project" in build_config and field_name in {"api_key", "project"}:
-            if api_key.startswith("pho_ask_"):
-                try:
-                    projects = await list_account_projects(api_key)
-                    build_config["project"]["options"] = [format_project_option(p) for p in projects]
-                except Exception:
-                    pass
-            elif api_key.startswith("pho_sk_"):
-                build_config["project"]["options"] = []
 
         try:
             project_id = await self._resolve_build_config_project_id(build_config, field_value, field_name)

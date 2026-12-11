@@ -31,6 +31,7 @@ def _make_event(
     *,
     event_type: str = "message.received",
     message_id: str = "pho_msg_in_1",
+    project_id: str = "pho_prj_1",
     space_id: str = "pho_spc_1",
     platform: str = "imessage",
     status: str = "received",
@@ -38,6 +39,7 @@ def _make_event(
     sent_by: dict[str, Any] | None = None,
     received_by: dict[str, Any] | None = None,
     omit_received_by: bool = False,
+    omit_object_project_id: bool = False,
 ) -> Data:
     msg: dict[str, Any] = {
         "id": message_id,
@@ -49,13 +51,15 @@ def _make_event(
         if sent_by is not None
         else {"id": "pho_usr_person", "kind": "person", "handle": "+14155550199"},
     }
+    if not omit_object_project_id:
+        msg["projectId"] = project_id
     if not omit_received_by:
         msg["receivedBy"] = (
             received_by
             if received_by is not None
             else {"id": "pho_usr_agent", "kind": "agent", "handle": "+14155550100"}
         )
-    return Data(data={"id": "pho_evt_1", "type": event_type, "data": {"object": msg}})
+    return Data(data={"id": "pho_evt_1", "type": event_type, "data": {"projectId": project_id, "object": msg}})
 
 
 def _make_component(event: Any, graph: _FakeGraph | None = None) -> tuple[PhotonMessageReceivedComponent, _FakeGraph]:
@@ -284,4 +288,18 @@ async def test_accepts_webhook_payload_wrapped_in_message_text(monkeypatch: pyte
     comp_data, graph_data = _make_component(Message(text="", data=dict(raw_event.data)))
     msg_data_2 = await comp_data.photon_message_received()
     assert msg_data_2.data["id"] == "pho_msg_via_message"
+    assert msg_data_2.data["projectId"] == "pho_prj_1"
     assert graph_data.excluded == []
+
+
+@pytest.mark.asyncio
+async def test_preserves_and_backfills_project_id_from_event_data() -> None:
+    # 1. Preserves data.object.projectId from Photon 2026-07-01 contract.
+    comp1, _ = _make_component(_make_event(project_id="pho_prj_direct"))
+    out1 = await comp1.photon_message_received()
+    assert out1.data["projectId"] == "pho_prj_direct"
+
+    # 2. Backfills projectId from event.data.projectId when data.object.projectId is absent.
+    comp2, _ = _make_component(_make_event(project_id="pho_prj_from_data", omit_object_project_id=True))
+    out2 = await comp2.photon_message_received()
+    assert out2.data["projectId"] == "pho_prj_from_data"

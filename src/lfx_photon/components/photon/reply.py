@@ -10,7 +10,17 @@ from lfx.schema.data import Data
 from lfx.utils.constants import MESSAGE_SENDER_AI, MESSAGE_SENDER_NAME_AI
 from photon_api.rpc_generated import SendMessageInput
 
-from lfx_photon._base import TEXT_FORMATS, PhotonAPIError, PhotonComponent, extract_text, unwrap_secret
+from lfx_photon._base import (
+    TEXT_FORMATS,
+    PhotonAPIError,
+    PhotonComponent,
+    api_key_input,
+    call_project_operation_once,
+    extract_prefixed_id,
+    extract_text,
+    resolve_project_id,
+    unwrap_secret,
+)
 from lfx_photon._memory import store_deduplicated_message
 
 
@@ -25,14 +35,14 @@ def _extract_received_dict(raw: Any) -> dict[str, Any]:
 class PhotonReplyComponent(PhotonComponent):
     display_name = "Photon: Reply"
     description = (
-        "Answer a received Photon message in its space using the receiving line, enforcing "
-        "at-most-once reply delivery and redelivery-safe per-space Langflow conversation memory."
+        "Answer a received Photon message in its project and space using the receiving line, "
+        "enforcing at-most-once reply delivery and redelivery-safe per-space Langflow conversation memory."
     )
     documentation = "https://photon.codes/docs/beta/api-reference/messages/send-a-message"
     name = "PhotonReplyComponent"
 
     inputs = [
-        *PhotonComponent.inputs,
+        api_key_input(),
         HandleInput(
             name="received_message",
             display_name="Received Message",
@@ -85,10 +95,22 @@ class PhotonReplyComponent(PhotonComponent):
         if not sender_id:
             raise ValueError("Received Message is missing receivedBy.id.")
 
+        raw_project_id = received.get("projectId")
+        project_id = (
+            extract_prefixed_id(raw_project_id, "pho_prj_")
+            if isinstance(raw_project_id, str) and raw_project_id.strip()
+            else ""
+        )
+        if not project_id:
+            project_id = await resolve_project_id(self)
+        if not project_id:
+            raise ValueError("Received Message is missing projectId, and PHOTON_PROJECT_ID is not set.")
+
         text_format = unwrap_secret(getattr(self, "text_format", "plain")) or "plain"
         if text_format not in TEXT_FORMATS:
             raise ValueError(f"Unsupported text format {text_format!r}. Choose one of: {', '.join(TEXT_FORMATS)}.")
 
+        api_key = self.require_api_key()
         idempotency_key = f"{inbound_message_id}.reply"
         body: dict[str, Any] = {
             "spaceId": space_id,
@@ -97,7 +119,9 @@ class PhotonReplyComponent(PhotonComponent):
         }
 
         try:
-            reply = await self.call_photon_once(
+            reply = await call_project_operation_once(
+                api_key,
+                project_id,
                 "send_message",
                 SendMessageInput,
                 key=idempotency_key,

@@ -30,8 +30,8 @@ lfx extension list
 
 - **Photon API Key** (`PHOTON_API_KEY`): every API-calling component defaults to the Langflow Credential Variable `PHOTON_API_KEY`. Both **Project API keys** (`pho_sk_...`) and **Account Service Keys** (`pho_ask_...`) are supported.
 - **Project** (`PHOTON_PROJECT_ID`):
-  - With an Account Service Key (`pho_ask_...`), click the refresh button on **Project** to list accessible projects and select one.
-  - With a Project API key (`pho_sk_...`), paste your project ID (`pho_prj_...`) into **Project**, or leave **Project** empty to fall back to the Langflow **Generic Global Variable** `PHOTON_PROJECT_ID` (or server environment variable `PHOTON_PROJECT_ID` when env fallback is enabled).
+  - Every project-scoped component (`Send Message`, `Send Attachment`, `Fetch Attachment`, `List Messages`, `List Spaces`, `Toolkit`) defaults to the Langflow **Global Variable** `PHOTON_PROJECT_ID` (`load_from_db=True`), with server environment variable fallback when enabled. Use the Global Variable selector to switch variables, or click `×` to paste a `pho_prj_...` project ID directly.
+  - **Photon: Reply** reads `projectId` directly from `Received Message` (populated by Photon's `2026-07-01` `message.received` event, falling back to `PHOTON_PROJECT_ID` only if a synthetic payload omits it), so it requires only **Photon API Key**.
 - **From** and **Space** comboboxes: click the refresh button to populate active project sending lines (`[platform] handle (pho_usr_...)`) and recent conversations (`[platform] kind (pho_spc_...)`). Foreign bots (`managedBy` / missing `resourceId` on Telegram) are excluded automatically. Retired resources are excluded when the API key has `platforms:read`; if the key lacks `platforms:read`, resource-tagged lines are retained without an active-resource check and may include unusable retired lines.
 
 ### Staging / custom API base URL
@@ -66,8 +66,8 @@ export PHOTON_API_URL=https://api.staging.photon.codes
 
 | Component | Class | Tool Mode | Summary |
 | --- | --- | --- | --- |
-| **Photon: Message Received** | `PhotonMessageReceivedComponent` | Disabled (bot-flow only) | Parses Photon `message.received` payloads from Langflow's built-in `Webhook` component, filters by platform/content type/text/regex, skips self-sent messages and control records (`message.read`, `space.typing.update`), sets `session_id = space.id`, and stores deduplicated inbound turns in Langflow session memory. Outputs `Message` (JSON) and `Text` (chat `Message`). |
-| **Photon: Reply** | `PhotonReplyComponent` | Disabled (bot-flow only) | Replies in the same `Space` using the receiving line (`receivedBy.id`) with deterministic `Idempotency-Key: <inbound_message_id>.reply`. Handles both `202` (`Idempotent-Replayed: true`) and `422` (`IDEMPOTENCY_KEY_REUSED`) without duplicate sends or duplicate session memory rows. Empty reply text sends nothing. |
+| **Photon: Message Received** | `PhotonMessageReceivedComponent` | Disabled (bot-flow only) | Parses Photon `message.received` payloads from Langflow's built-in `Webhook` component (preserving `projectId` from `data.object` / `data`), filters by platform/content type/text/regex, skips self-sent messages and control records (`message.read`, `space.typing.update`), sets `session_id = space.id`, and stores deduplicated inbound turns in Langflow session memory. Outputs `Message` (JSON) and `Text` (chat `Message`). |
+| **Photon: Reply** | `PhotonReplyComponent` | Disabled (bot-flow only) | Replies in the received message's project (`projectId`) and `Space` using the receiving line (`receivedBy.id`) with deterministic `Idempotency-Key: <inbound_message_id>.reply` (no separate `Project` input needed). Handles both `202` (`Idempotent-Replayed: true`) and `422` (`IDEMPOTENCY_KEY_REUSED`) without duplicate sends or duplicate session memory rows. Empty reply text sends nothing. |
 
 ## Photon: Toolkit reference (20 tools)
 
