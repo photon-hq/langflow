@@ -154,6 +154,13 @@ async def test_toolkit_get_tools_zero_io_defaults_and_read_only(monkeypatch: pyt
     monkeypatch.delenv("PHOTON_PROJECT_ID", raising=False)
 
     comp = PhotonToolkitComponent()
+    # Default unresolved PHOTON_PROJECT_ID variable name must report project_configured=False.
+    assert comp.build_metadata().data["project_configured"] is False
+    comp.project = "STAGING_PROJECT_ID"
+    assert comp.build_metadata().data["project_configured"] is False
+    comp.project = "pho_prj_1"
+    assert comp.build_metadata().data["project_configured"] is True
+
     comp.api_key = ""
     comp.project = ""
     comp.read_only = False
@@ -161,6 +168,7 @@ async def test_toolkit_get_tools_zero_io_defaults_and_read_only(monkeypatch: pyt
     # Non-tool metadata output also performs zero network I/O.
     meta = comp.build_metadata()
     assert meta.data["read_only"] is False
+    assert meta.data["project_configured"] is False
     assert len(meta.data["available_tools"]) == 20
     assert meta.data["default_tools"] == list(DEFAULT_TOOLS)
 
@@ -190,7 +198,7 @@ async def test_toolkit_get_tools_zero_io_defaults_and_read_only(monkeypatch: pyt
     # Read Only toggle via update_build_config + run_and_validate_update_outputs refreshes Actions panel.
     build_config: dict[str, Any] = {
         "api_key": {"value": "", "load_from_db": False},
-        "project": {"value": "", "options": []},
+        "project": {"value": "", "load_from_db": False},
         "from_line": {"value": "", "options": []},
         "read_only": {"value": False},
     }

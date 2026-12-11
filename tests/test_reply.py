@@ -84,6 +84,8 @@ def test_reply_disables_tool_mode_and_omits_project_input() -> None:
     input_names = {inp.name for inp in comp.inputs}
     assert input_names == {"api_key", "received_message", "text_format", "text"}
     assert "project" not in input_names
+    api_key_inp = next(inp for inp in comp.inputs if inp.name == "api_key")
+    assert api_key_inp.real_time_refresh is False
     assert not any(getattr(inp, "tool_mode", False) for inp in comp.inputs)
     assert not getattr(comp, "add_tool_output", False)
 

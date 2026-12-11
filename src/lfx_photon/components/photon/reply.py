@@ -16,7 +16,6 @@ from lfx_photon._base import (
     PhotonComponent,
     api_key_input,
     call_project_operation_once,
-    extract_prefixed_id,
     extract_text,
     resolve_project_id,
     unwrap_secret,
@@ -42,7 +41,7 @@ class PhotonReplyComponent(PhotonComponent):
     name = "PhotonReplyComponent"
 
     inputs = [
-        api_key_input(),
+        api_key_input(real_time_refresh=False),
         HandleInput(
             name="received_message",
             display_name="Received Message",
@@ -96,11 +95,7 @@ class PhotonReplyComponent(PhotonComponent):
             raise ValueError("Received Message is missing receivedBy.id.")
 
         raw_project_id = received.get("projectId")
-        project_id = (
-            extract_prefixed_id(raw_project_id, "pho_prj_")
-            if isinstance(raw_project_id, str) and raw_project_id.strip()
-            else ""
-        )
+        project_id = raw_project_id.strip() if isinstance(raw_project_id, str) else ""
         if not project_id:
             project_id = await resolve_project_id(self)
         if not project_id:

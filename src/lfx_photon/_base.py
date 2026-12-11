@@ -861,44 +861,70 @@ async def _lookup_global_variable(component: Component, var_name: str, field_nam
     return ""
 
 
+def _vertex_project_template(component: Component) -> tuple[bool, str]:
+    """Return ``(load_from_db, value)`` from the component's Langflow vertex template when present."""
+    vertex = getattr(component, "_vertex", None)
+    data = getattr(vertex, "data", None)
+    if not isinstance(data, Mapping):
+        return False, ""
+    node = data.get("node")
+    template = node.get("template") if isinstance(node, Mapping) else None
+    project_cfg = template.get("project") if isinstance(template, Mapping) else None
+    if not isinstance(project_cfg, Mapping):
+        return False, ""
+    return bool(project_cfg.get("load_from_db")), unwrap_secret(project_cfg.get("value", ""))
+
+
 async def resolve_project_id(
     component: Component,
     raw_project: Any = None,
     *,
-    load_from_db: bool = False,
+    load_from_db: bool | None = None,
 ) -> str:
-    """Resolve the Photon project ID with crash-safe 3-layer Global Variable fallback.
+    """Resolve the Photon project ID with crash-safe 3-layer Generic Global Variable fallback.
 
     1. Explicit ``pho_prj_...`` ID (or legacy ``Name (pho_prj_...)`` label).
-    2. Global Variable lookup for ``project`` when ``load_from_db=True`` or when
-       ``project`` equals ``PHOTON_PROJECT_ID`` or is empty:
-       - Langflow ``Component.get_variable(var_name, "project", session)`` (unwrapping
-         ``SecretStr`` if stored as a Credential variable).
+    2. Global Variable lookup when ``load_from_db=True`` or when ``project`` equals
+       ``PHOTON_PROJECT_ID``:
+       - Langflow ``Component.get_variable(var_name, "project", session)`` (note: Langflow's
+         ``StrInput`` accepts Generic Global Variables and rejects Credential variables).
        - Standalone ``lfx`` request_scope / ``get_variable_service().get_variable(var_name)``.
        - Process environment ``safe_getenv(var_name)`` when ``not is_env_fallback_disabled()``.
+    3. When the component's template binds ``project`` to an explicit Global Variable
+       (for example ``STAGING_PROJECT_ID``) and Langflow hydration set the field to ``None``
+       because that variable was missing, resolve only that selected variable and return ``""``
+       rather than falling back to ``PHOTON_PROJECT_ID``. Default fallback to
+       ``PHOTON_PROJECT_ID`` applies only when ``project`` is deliberately empty or absent.
     """
+    tpl_load_from_db, tpl_value = _vertex_project_template(component) if raw_project is None else (False, "")
+    effective_load_from_db = tpl_load_from_db if load_from_db is None else load_from_db
+
     candidate = unwrap_secret(raw_project if raw_project is not None else getattr(component, "project", ""))
     if candidate:
         extracted = extract_prefixed_id(candidate, "pho_prj_")
         if extracted.startswith("pho_prj_"):
             return extracted
-        if load_from_db or candidate == DEFAULT_PROJECT_ID_VAR:
+        if effective_load_from_db or candidate == DEFAULT_PROJECT_ID_VAR:
             resolved = await _lookup_global_variable(component, candidate, "project")
             return extract_prefixed_id(resolved, "pho_prj_") if resolved else ""
         return extracted
+
+    if tpl_load_from_db and tpl_value:
+        resolved = await _lookup_global_variable(component, tpl_value, "project")
+        return extract_prefixed_id(resolved, "pho_prj_") if resolved else ""
 
     resolved = await _lookup_global_variable(component, DEFAULT_PROJECT_ID_VAR, "project")
     return extract_prefixed_id(resolved, "pho_prj_") if resolved else ""
 
 
-def api_key_input() -> SecretStrInput:
+def api_key_input(*, real_time_refresh: bool = True) -> SecretStrInput:
     """Return the shared Photon API Key input."""
     return SecretStrInput(
         name="api_key",
         display_name="Photon API Key",
         value=DEFAULT_API_KEY_VAR,
         load_from_db=True,
-        real_time_refresh=True,
+        real_time_refresh=real_time_refresh,
         required=True,
         info=(
             "Photon project API key (pho_sk_...) or account service key (pho_ask_...). "
@@ -908,7 +934,7 @@ def api_key_input() -> SecretStrInput:
 
 
 def project_input() -> StrInput:
-    """Return the shared Photon Project ID input backed by Global Variables."""
+    """Return the shared Photon Project ID input backed by Generic Global Variables."""
     return StrInput(
         name="project",
         display_name="Project",
@@ -918,8 +944,8 @@ def project_input() -> StrInput:
         required=False,
         tool_mode=False,
         info=(
-            "Photon project ID (pho_prj_...). Defaults to the Langflow Global Variable "
-            "PHOTON_PROJECT_ID; select any Global Variable or click × to paste a project ID."
+            "Photon project ID (pho_prj_...). Defaults to the Langflow Generic Global Variable "
+            "PHOTON_PROJECT_ID (not Credential); select a Generic Global Variable or click × to paste a project ID."
         ),
     )
 
@@ -947,8 +973,14 @@ class PhotonComponent(Component):
     async def require_project_id(self) -> str:
         project_id = await resolve_project_id(self)
         if not project_id:
+            tpl_load_from_db, tpl_value = _vertex_project_template(self)
+            if tpl_load_from_db and tpl_value and tpl_value != DEFAULT_PROJECT_ID_VAR:
+                raise ValueError(
+                    f"Photon Project ID is required. Generic Global Variable {tpl_value!r} could not be resolved; "
+                    "configure it in Langflow Global Variables or enter a pho_prj_... project ID."
+                )
             raise ValueError(
-                "Photon Project ID is required. Configure the PHOTON_PROJECT_ID Global Variable "
+                "Photon Project ID is required. Configure the PHOTON_PROJECT_ID Generic Global Variable "
                 "or enter a pho_prj_... project ID."
             )
         return project_id
@@ -969,19 +1001,40 @@ class PhotonComponent(Component):
         project_id = await self.require_project_id()
         return await call_project_operation_once(api_key, project_id, operation, input_type, key=key, **request)
 
+    def _read_build_config_candidate(
+        self,
+        build_config: Mapping[str, Any],
+        target: str,
+        field_value: Any,
+        changed_field: str | None,
+        *,
+        hydrated_prefixes: tuple[str, ...],
+    ) -> tuple[str, bool]:
+        field_cfg = build_config.get(target)
+        load_from_db = bool(field_cfg.get("load_from_db")) if isinstance(field_cfg, Mapping) else False
+        if changed_field == target:
+            return unwrap_secret(field_value), load_from_db
+        self_val = unwrap_secret(getattr(self, target, ""))
+        # In Langflow /custom_component/update, set_attributes() may have already hydrated
+        # a load_from_db variable into self.<target> while build_config still holds its variable name.
+        if load_from_db and self_val.startswith(hydrated_prefixes):
+            return self_val, True
+        if isinstance(field_cfg, Mapping):
+            return unwrap_secret(field_cfg.get("value", "")), load_from_db
+        return self_val, load_from_db
+
     async def _resolve_build_config_api_key(
         self, build_config: dict[str, Any], field_value: Any, field_name: str | None
     ) -> str:
-        api_key_field = build_config.get("api_key")
-        if field_name == "api_key":
-            candidate = unwrap_secret(field_value)
-        else:
-            candidate = unwrap_secret(getattr(self, "api_key", "")) or unwrap_secret(
-                api_key_field.get("value") if isinstance(api_key_field, Mapping) else ""
-            )
+        candidate, load_from_db = self._read_build_config_candidate(
+            build_config,
+            "api_key",
+            field_value,
+            field_name,
+            hydrated_prefixes=("pho_sk_", "pho_ask_"),
+        )
         if candidate.startswith(("pho_sk_", "pho_ask_")):
             return candidate
-        load_from_db = bool(api_key_field.get("load_from_db")) if isinstance(api_key_field, Mapping) else False
         if candidate and (load_from_db or candidate == DEFAULT_API_KEY_VAR):
             resolved = await _lookup_global_variable(self, candidate, "api_key")
             if resolved:
@@ -991,17 +1044,14 @@ class PhotonComponent(Component):
     async def _resolve_build_config_project_id(
         self, build_config: dict[str, Any], field_value: Any, field_name: str | None
     ) -> str:
-        project_field = build_config.get("project")
-        raw_project = (
-            field_value
-            if field_name == "project"
-            else (
-                getattr(self, "project", "")
-                or (project_field.get("value", "") if isinstance(project_field, Mapping) else "")
-            )
+        candidate, load_from_db = self._read_build_config_candidate(
+            build_config,
+            "project",
+            field_value,
+            field_name,
+            hydrated_prefixes=("pho_prj_",),
         )
-        load_from_db = bool(project_field.get("load_from_db")) if isinstance(project_field, Mapping) else False
-        return await resolve_project_id(self, raw_project=raw_project, load_from_db=load_from_db)
+        return await resolve_project_id(self, raw_project=candidate, load_from_db=load_from_db)
 
     async def update_build_config(
         self,
@@ -1031,7 +1081,7 @@ class PhotonComponent(Component):
         except Exception:
             project_id = ""
 
-        if not project_id:
+        if not project_id or not project_id.startswith("pho_prj_"):
             return build_config
 
         if "from_line" in build_config and field_name in {"api_key", "project", "from_line"}:

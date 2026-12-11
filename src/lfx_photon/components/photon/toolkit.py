@@ -32,7 +32,6 @@ from photon_api.rpc_generated import (
 
 from lfx_photon import _base
 from lfx_photon._base import (
-    DEFAULT_PROJECT_ID_VAR,
     PhotonAPIError,
     PhotonComponent,
     UnknownOutcomeError,
@@ -195,7 +194,7 @@ class PhotonToolkitComponent(PhotonComponent):
                 "read_only": is_read_only,
                 "default_tools": defaults,
                 "available_tools": available,
-                "project_configured": bool(raw_project and raw_project != DEFAULT_PROJECT_ID_VAR),
+                "project_configured": extract_prefixed_id(raw_project, "pho_prj_").startswith("pho_prj_"),
                 "from_configured": bool(unwrap_secret(getattr(self, "from_line", ""))),
             }
         )
