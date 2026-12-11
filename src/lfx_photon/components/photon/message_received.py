@@ -255,7 +255,14 @@ class PhotonMessageReceivedComponent(Component):
             if not matched:
                 return None, f"Skipped: text does not match regex {text_regex!r}."
 
-        return dict(message), None
+        result = dict(message)
+        raw_msg_project_id = result.get("projectId")
+        if not isinstance(raw_msg_project_id, str) or not raw_msg_project_id.strip():
+            raw_data_project_id = data_obj.get("projectId") if isinstance(data_obj, Mapping) else None
+            if isinstance(raw_data_project_id, str) and raw_data_project_id.strip():
+                result["projectId"] = raw_data_project_id.strip()
+
+        return result, None
 
     def _get_passing_message(self) -> dict[str, Any] | None:
         message, reason = self._evaluate_event()

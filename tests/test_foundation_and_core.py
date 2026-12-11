@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 from lfx.extension import validate_extension
 from lfx.extension.loader._detection import collect_component_classes
+from lfx.io import StrInput
 from lfx.schema.data import Data
 from lfx.schema.message import Message
 from lfx.services.variable.exceptions import VariableNotFoundError
@@ -128,19 +129,75 @@ def test_staging_url_override_via_env_only(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_project_id_fallback_db_secret_and_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_project_id_fallback_generic_var_and_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
     comp = PhotonSendMessageComponent()
+    project_inp = next(inp for inp in comp.inputs if inp.name == "project")
+    assert isinstance(project_inp, StrInput)
+    assert project_inp.load_from_db is True
+    assert project_inp.value == "PHOTON_PROJECT_ID"
+    assert project_inp.real_time_refresh is True
+    assert project_inp.tool_mode is False
+    assert "Generic Global Variable" in (project_inp.info or "")
+
     comp.project = "My Project (pho_prj_explicit)"
     assert await resolve_project_id(comp) == "pho_prj_explicit"
 
-    comp.project = ""
-
     async def _fake_get_var(name: str, field: str, session: Any) -> Any:
-        assert name == "PHOTON_PROJECT_ID"
         assert field == "project"
-        return SecretStr("pho_prj_from_db")
+        # StrInput(load_from_db=True) accepts Generic Global Variables (plain str) and rejects Credential variables.
+        if name == "PHOTON_PROJECT_ID":
+            return "pho_prj_from_db"
+        if name == "STAGING_PROJECT_ID":
+            return "pho_prj_staging_var"
+        raise VariableNotFoundError(name)
 
     monkeypatch.setattr(comp, "get_variable", _fake_get_var)
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_from_env")
+
+    # Empty project or unresolved default variable name resolves PHOTON_PROJECT_ID.
+    comp.project = ""
+    assert await resolve_project_id(comp) == "pho_prj_from_db"
+    comp.project = "PHOTON_PROJECT_ID"
+    assert await resolve_project_id(comp) == "pho_prj_from_db"
+
+    # Custom Global Variable name resolves when load_from_db=True.
+    assert await resolve_project_id(comp, raw_project="STAGING_PROJECT_ID", load_from_db=True) == "pho_prj_staging_var"
+    # Missing variable returns empty string instead of treating the variable name as a literal ID.
+    assert await resolve_project_id(comp, raw_project="MISSING_PROJECT_VAR", load_from_db=True) == ""
+
+    # Unresolved custom Global Variable in vertex template (Langflow hydrated self.project=None)
+    # must NOT silently fall back to PHOTON_PROJECT_ID.
+    comp._vertex = cast(
+        Any,
+        SimpleNamespace(
+            data={"node": {"template": {"project": {"load_from_db": True, "value": "MISSING_PROJECT_VAR"}}}}
+        ),
+    )
+    comp.project = None
+    assert await resolve_project_id(comp) == ""
+    with pytest.raises(ValueError, match="MISSING_PROJECT_VAR"):
+        await comp.require_project_id()
+
+    # Unhydrated standalone value with load_from_db=True in template also resolves via variable lookup (never literal).
+    comp.project = "MISSING_PROJECT_VAR"
+    assert await resolve_project_id(comp) == ""
+
+    # Resolvable custom Global Variable in template succeeds even when self.project was hydrated to None.
+    comp._vertex = cast(
+        Any,
+        SimpleNamespace(
+            data={"node": {"template": {"project": {"load_from_db": True, "value": "STAGING_PROJECT_ID"}}}}
+        ),
+    )
+    comp.project = None
+    assert await resolve_project_id(comp) == "pho_prj_staging_var"
+
+    # Deliberately blank literal project (load_from_db=False, value="") still falls back to PHOTON_PROJECT_ID.
+    comp._vertex = cast(
+        Any,
+        SimpleNamespace(data={"node": {"template": {"project": {"load_from_db": False, "value": ""}}}}),
+    )
+    comp.project = ""
     assert await resolve_project_id(comp) == "pho_prj_from_db"
 
 
@@ -352,28 +409,13 @@ async def test_list_project_agent_users_degrades_on_403_platforms_read(
 
 
 # ---------------------------------------------------------------------------
-# update_build_config (pho_ask_, pho_sk_, error handling, Space & From refresh)
+# update_build_config (Global Variable resolution, Space & From refresh, graceful errors)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_update_build_config_pho_ask_and_graceful_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_update_build_config_resolves_global_vars_and_handles_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     state = patch_photon(monkeypatch)
-    state.on(
-        "organizations",
-        "list_organizations",
-        lambda _op, _p: {"organizations": [{"organizationId": "pho_org_1", "name": "Acme"}]},
-    )
-    state.on(
-        "organizations.projects",
-        "list",
-        lambda _op, _p: {
-            "projects": [
-                {"projectId": "pho_prj_active", "name": "Prod", "deletedAt": None},
-                {"projectId": "pho_prj_deleted", "name": "Old", "deletedAt": "2026-01-01T00:00:00Z"},
-            ]
-        },
-    )
     state.on("projects.platforms", "list_resources", lambda _op, _p: {"resources": [{"id": "res_1"}]})
     state.on(
         "projects",
@@ -397,44 +439,104 @@ async def test_update_build_config_pho_ask_and_graceful_errors(monkeypatch: pyte
     )
 
     comp = PhotonSendMessageComponent()
+
+    async def _fake_get_var(name: str, field: str, session: Any) -> Any:
+        mapping = {
+            "PHOTON_API_KEY": SecretStr("pho_sk_from_var"),
+            "PHOTON_PROJECT_ID": "pho_prj_from_var",
+            "STAGING_PROJECT_ID": "pho_prj_staging",
+        }
+        if name in mapping:
+            return mapping[name]
+        raise VariableNotFoundError(name)
+
+    monkeypatch.setattr(comp, "get_variable", _fake_get_var)
+
     build_config: dict[str, Any] = {
-        "api_key": {"value": "pho_ask_valid", "load_from_db": False},
-        "project": {"value": "", "options": []},
+        "api_key": {"value": "PHOTON_API_KEY", "load_from_db": True},
+        "project": {"value": "PHOTON_PROJECT_ID", "load_from_db": True},
         "from_line": {"value": "", "options": []},
         "space": {"value": "", "options": []},
     }
 
-    # Incomplete key does not raise or hit the API.
-    result = await comp.update_build_config(build_config, "pho_", "api_key")
-    assert result["project"]["options"] == []
+    # Incomplete literal key does not raise or hit the API.
+    result = await comp.update_build_config(
+        {**build_config, "api_key": {"value": "pho_", "load_from_db": False}},
+        "pho_",
+        "api_key",
+    )
+    assert result["from_line"]["options"] == []
+    assert result["space"]["options"] == []
     assert len(state.calls) == 0
 
-    # Valid pho_ask_ populates Project dropdown (excluding deleted projects).
-    result = await comp.update_build_config(build_config, "pho_ask_valid", "api_key")
-    assert result["project"]["options"] == ["Prod (pho_prj_active)"]
+    # Incomplete literal project ID clears stale options and does not hit the API.
+    incomplete_project_cfg = {
+        **build_config,
+        "project": {"value": "pho_", "load_from_db": False},
+        "from_line": {"value": "", "options": ["[imessage] stale (pho_usr_stale)"]},
+        "space": {"value": "", "options": ["[imessage] direct (pho_spc_stale)"]},
+    }
+    result = await comp.update_build_config(incomplete_project_cfg, "pho_", "project")
+    assert result["from_line"]["options"] == []
+    assert result["space"]["options"] == []
+    assert len(state.calls) == 0
 
-    # Selecting a project refreshes From and Space comboboxes.
-    comp.api_key = "pho_ask_valid"
-    result = await comp.update_build_config(build_config, "Prod (pho_prj_active)", "project")
+    # Default PHOTON_API_KEY + PHOTON_PROJECT_ID Global Variables populate From and Space.
+    result = await comp.update_build_config(build_config, "PHOTON_API_KEY", "api_key")
     assert result["from_line"]["options"] == ["[imessage] +14155550100 (pho_usr_agent)"]
     assert result["space"]["options"] == ["[imessage] direct (pho_spc_1)"]
+    assert any(c.dumped["path"]["id"] == "pho_prj_from_var" for c in state.calls if c.operation == "list_spaces")
 
-    # pho_sk_ skips list_organizations and clears stale project options without raising.
+    # Switching Project to another Global Variable refreshes From and Space for that project.
     state.calls.clear()
-    comp.project = "pho_prj_active"
-    await comp.update_build_config(build_config, "pho_sk_proj", "api_key")
-    assert all(c.operation != "list_organizations" for c in state.calls)
-    assert build_config["project"]["options"] == []
+    build_config["project"] = {"value": "STAGING_PROJECT_ID", "load_from_db": True}
+    result = await comp.update_build_config(build_config, "STAGING_PROJECT_ID", "project")
+    assert result["from_line"]["options"] == ["[imessage] +14155550100 (pho_usr_agent)"]
+    assert any(c.dumped["path"]["id"] == "pho_prj_staging" for c in state.calls if c.operation == "list_spaces")
 
-    # Auth / network errors never raise out of update_build_config.
+    # Pasting a literal pho_prj_... ID (load_from_db=False) also refreshes From and Space.
+    state.calls.clear()
+    build_config["project"] = {"value": "pho_prj_literal", "load_from_db": False}
+    result = await comp.update_build_config(build_config, "pho_prj_literal", "project")
+    assert any(c.dumped["path"]["id"] == "pho_prj_literal" for c in state.calls if c.operation == "list_spaces")
+
+    # Refreshing From or Space directly uses build_config['project']['value'] (not shadowed by default self.project).
+    state.calls.clear()
+    result = await comp.update_build_config(build_config, "", "from_line")
+    assert result["from_line"]["options"] == ["[imessage] +14155550100 (pho_usr_agent)"]
+    assert any(c.dumped["path"]["id"] == "pho_prj_literal" for c in state.calls if c.operation == "list_users")
+    state.calls.clear()
+    result = await comp.update_build_config(build_config, "", "space")
+    assert result["space"]["options"] == ["[imessage] direct (pho_spc_1)"]
+    assert any(c.dumped["path"]["id"] == "pho_prj_literal" for c in state.calls if c.operation == "list_spaces")
+
+    # When Langflow /custom_component/update already hydrated self.api_key / self.project for load_from_db=True,
+    # refreshing From reuses the hydrated values even if the variable name is not in local get_variable.
+    state.calls.clear()
+    hydrated_comp = PhotonSendMessageComponent()
+    hydrated_comp.api_key = "pho_sk_hydrated"
+    hydrated_comp.project = "pho_prj_hydrated"
+    hydrated_cfg: dict[str, Any] = {
+        "api_key": {"value": "UNMAPPED_KEY_VAR", "load_from_db": True},
+        "project": {"value": "UNMAPPED_PROJECT_VAR", "load_from_db": True},
+        "from_line": {"value": "", "options": []},
+        "space": {"value": "", "options": []},
+    }
+    hydrated_res = await hydrated_comp.update_build_config(hydrated_cfg, "", "from_line")
+    assert hydrated_res["from_line"]["options"] == ["[imessage] +14155550100 (pho_usr_agent)"]
+    assert any(c.dumped["path"]["id"] == "pho_prj_hydrated" for c in state.calls if c.operation == "list_users")
+
+    # Auth / network errors never raise out of update_build_config (and actually attempt the refresh calls).
+    state.calls.clear()
+    state.on("projects", "list_users", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
     state.on(
-        "organizations",
-        "list_organizations",
+        "projects",
+        "list_spaces",
         lambda _op, _p: (_ for _ in ()).throw(make_api_error(401, code="UNAUTHORIZED", detail="bad key")),
     )
-    state.on("projects", "list_users", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
     res = await comp.update_build_config(build_config, "pho_ask_bad", "api_key")
     assert res is build_config
+    assert any(c.operation == "list_spaces" and c.dumped["path"]["id"] == "pho_prj_literal" for c in state.calls)
 
 
 # ---------------------------------------------------------------------------
@@ -1225,17 +1327,19 @@ async def test_resolve_from_agent_validation_truncation_and_credential_reset(
     with pytest.raises(ValueError, match="paste its pho_usr_"):
         await resolve_from_agent("pho_sk_test", "pho_prj_1", "+14155550101")
 
-    # 3. Changing api_key clears stale Project, From, and Space options before attempting refresh.
+    # 3. Changing api_key clears stale From and Space options before attempting refresh.
+    state.calls.clear()
     state.on("projects", "list_users", lambda _op, _p: (_ for _ in ()).throw(make_api_error(403, code="FORBIDDEN")))
     state.on("projects", "list_spaces", lambda _op, _p: (_ for _ in ()).throw(make_api_error(403, code="FORBIDDEN")))
     comp = PhotonSendMessageComponent()
     build_config: dict[str, Any] = {
-        "api_key": {"value": "pho_sk_new"},
-        "project": {"value": "Old (pho_prj_old)", "options": ["Old (pho_prj_old)"]},
+        "api_key": {"value": "pho_sk_new", "load_from_db": False},
+        "project": {"value": "pho_prj_old", "load_from_db": False},
         "from_line": {"value": "", "options": ["[imessage] +1 (pho_usr_old)"]},
         "space": {"value": "", "options": ["[imessage] direct (pho_spc_old)"]},
     }
     updated = await comp.update_build_config(build_config, "pho_sk_new", "api_key")
-    assert updated["project"]["options"] == []
     assert updated["from_line"]["options"] == []
     assert updated["space"]["options"] == []
+    assert any(c.operation == "list_users" and c.dumped["path"]["id"] == "pho_prj_old" for c in state.calls)
+    assert any(c.operation == "list_spaces" and c.dumped["path"]["id"] == "pho_prj_old" for c in state.calls)

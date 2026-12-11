@@ -61,30 +61,38 @@ class _FakeMemoryStore:
 def _received_data(
     *,
     message_id: str = "pho_msg_in_1",
+    project_id: str | None = "pho_prj_1",
     space_id: str = "pho_spc_1",
     received_by_id: str = "pho_usr_agent_1",
 ) -> Data:
-    return Data(
-        data={
-            "id": message_id,
-            "platform": "imessage",
-            "status": "received",
-            "space": {"id": space_id, "platform": "imessage", "kind": "direct"},
-            "sentBy": {"id": "pho_usr_person_1", "kind": "person", "handle": "+14155550199"},
-            "receivedBy": {"id": received_by_id, "kind": "agent", "handle": "+14155550100"},
-            "content": {"type": "text", "format": "plain", "text": "Hi"},
-        }
-    )
+    payload: dict[str, Any] = {
+        "id": message_id,
+        "platform": "imessage",
+        "status": "received",
+        "space": {"id": space_id, "platform": "imessage", "kind": "direct"},
+        "sentBy": {"id": "pho_usr_person_1", "kind": "person", "handle": "+14155550199"},
+        "receivedBy": {"id": received_by_id, "kind": "agent", "handle": "+14155550100"},
+        "content": {"type": "text", "format": "plain", "text": "Hi"},
+    }
+    if project_id is not None:
+        payload["projectId"] = project_id
+    return Data(data=payload)
 
 
-def test_reply_disables_tool_mode() -> None:
+def test_reply_disables_tool_mode_and_omits_project_input() -> None:
     comp = PhotonReplyComponent()
+    input_names = {inp.name for inp in comp.inputs}
+    assert input_names == {"api_key", "received_message", "text_format", "text"}
+    assert "project" not in input_names
+    api_key_inp = next(inp for inp in comp.inputs if inp.name == "api_key")
+    assert api_key_inp.real_time_refresh is False
     assert not any(getattr(inp, "tool_mode", False) for inp in comp.inputs)
     assert not getattr(comp, "add_tool_output", False)
 
 
 @pytest.mark.asyncio
 async def test_reply_normal_202_and_per_space_memory_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PHOTON_PROJECT_ID", raising=False)
     state = patch_photon(monkeypatch)
     store = _FakeMemoryStore()
     store.install(monkeypatch)
@@ -101,8 +109,7 @@ async def test_reply_normal_202_and_per_space_memory_isolation(monkeypatch: pyte
 
     comp = PhotonReplyComponent()
     comp.api_key = "pho_sk_test"
-    comp.project = "pho_prj_1"
-    comp.received_message = _received_data(message_id="pho_msg_in_1", space_id="pho_spc_a")
+    comp.received_message = _received_data(message_id="pho_msg_in_1", project_id="pho_prj_a", space_id="pho_spc_a")
     comp.text_format = "markdown"
     comp.text = Message(text="Hello back!")
     comp._vertex = cast(Any, SimpleNamespace(id="vertex_reply", graph=graph))
@@ -112,6 +119,7 @@ async def test_reply_normal_202_and_per_space_memory_isolation(monkeypatch: pyte
     assert out.data["idempotencyKey"] == "pho_msg_in_1.reply"
 
     send_call = state.calls[-1]
+    assert send_call.dumped["path"]["id"] == "pho_prj_a"
     assert send_call.dumped["headers"] == {"Idempotency-Key": "pho_msg_in_1.reply"}
     assert send_call.dumped["body"] == {
         "spaceId": "pho_spc_a",
@@ -132,15 +140,16 @@ async def test_reply_normal_202_and_per_space_memory_isolation(monkeypatch: pyte
     assert store.store_kwargs[0]["flow_id"] == UUID(flow_id)
     assert store.store_kwargs[0]["user_id"] == UUID(user_id)
 
-    # A reply in a different space stores under its own space session_id.
+    # A reply in a different project and space routes to that message's projectId and session_id.
     state.on(
         "projects",
         "send_message",
         lambda _op, _p: {"id": "pho_msg_sent_2", "space": {"id": "pho_spc_b"}, "status": "dispatched"},
     )
-    comp.received_message = _received_data(message_id="pho_msg_in_2", space_id="pho_spc_b")
+    comp.received_message = _received_data(message_id="pho_msg_in_2", project_id="pho_prj_b", space_id="pho_spc_b")
     comp.text = "Hello space B!"
     await comp.photon_reply()
+    assert state.calls[-1].dumped["path"]["id"] == "pho_prj_b"
     assert store.store_calls == 2
     assert {m.session_id for m in store.messages} == {"pho_spc_a", "pho_spc_b"}
 
@@ -154,7 +163,6 @@ async def test_reply_empty_text_sends_nothing(monkeypatch: pytest.MonkeyPatch) -
 
     comp = PhotonReplyComponent()
     comp.api_key = "pho_sk_test"
-    comp.project = "pho_prj_1"
     comp.received_message = _received_data()
     comp.text_format = "plain"
     comp.text = "   "
@@ -184,7 +192,6 @@ async def test_reply_422_idempotency_key_reused_skips_cleanly(monkeypatch: pytes
 
     comp = PhotonReplyComponent()
     comp.api_key = "pho_sk_test"
-    comp.project = "pho_prj_1"
     comp.received_message = _received_data(message_id="pho_msg_dup")
     comp.text_format = "plain"
     comp.text = "Different agent reply"
@@ -213,7 +220,6 @@ async def test_reply_replayed_202_dedups_and_recovers_missing_db_write(monkeypat
 
     comp = PhotonReplyComponent()
     comp.api_key = "pho_sk_test"
-    comp.project = "pho_prj_1"
     comp.received_message = _received_data(message_id="pho_msg_in_replay", space_id="pho_spc_1")
     comp.text_format = "plain"
     comp.text = "Same text"
@@ -245,7 +251,6 @@ async def test_reply_409_in_progress_surfaces_retryable_error(monkeypatch: pytes
 
     comp = PhotonReplyComponent()
     comp.api_key = "pho_sk_test"
-    comp.project = "pho_prj_1"
     comp.received_message = _received_data(message_id="pho_msg_409")
     comp.text_format = "plain"
     comp.text = "Reply text"
@@ -254,3 +259,33 @@ async def test_reply_409_in_progress_surfaces_retryable_error(monkeypatch: pytes
     with pytest.raises(PhotonAPIError, match="IDEMPOTENCY_REQUEST_IN_PROGRESS"):
         await comp.photon_reply()
     assert store.store_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_reply_project_id_fallback_and_missing_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = patch_photon(monkeypatch)
+    store = _FakeMemoryStore()
+    store.install(monkeypatch)
+    state.on(
+        "projects",
+        "send_message",
+        lambda _op, _p: {"id": "pho_msg_fallback", "space": {"id": "pho_spc_1"}, "status": "dispatched"},
+    )
+
+    comp = PhotonReplyComponent()
+    comp.api_key = "pho_sk_test"
+    comp.received_message = _received_data(message_id="pho_msg_no_prj", project_id=None)
+    comp.text_format = "plain"
+    comp.text = "Fallback reply"
+    comp._vertex = cast(Any, SimpleNamespace(id="vertex_reply", graph=_FakeGraph()))
+
+    # Synthetic payload without projectId falls back to PHOTON_PROJECT_ID.
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_env_fallback")
+    out = await comp.photon_reply()
+    assert out.data["id"] == "pho_msg_fallback"
+    assert state.calls[-1].dumped["path"]["id"] == "pho_prj_env_fallback"
+
+    # Missing both Received Message.projectId and PHOTON_PROJECT_ID raises cleanly.
+    monkeypatch.delenv("PHOTON_PROJECT_ID", raising=False)
+    with pytest.raises(ValueError, match="missing projectId"):
+        await comp.photon_reply()
