@@ -14,7 +14,6 @@ from photon_api.rpc_generated import (
     CountMessagesInput,
     CountSpacesInput,
     CountUsersInput,
-    CreateOrGetSpaceInput,
     CreateOrGetUserInput,
     GetAttachmentInput,
     GetMessageInput,
@@ -24,20 +23,21 @@ from photon_api.rpc_generated import (
     ListMessagesInput,
     ListSpacesInput,
     ListUsersInput,
-    MarkMessageReadInput,
+    MarkSpaceReadInput,
     SendMessageInput,
-    SetSpaceTypingInput,
-    ShareSpaceProfileInput,
+    UpdateSpaceInput,
 )
 
 from lfx_photon import _base
 from lfx_photon._base import (
     PhotonAPIError,
     PhotonComponent,
+    SpacePendingError,
     UnknownOutcomeError,
     build_email_options,
     call_project_operation,
     call_project_operation_once,
+    create_or_get_space_once,
     extract_prefixed_id,
     order_space_participants,
     resolve_from_agent,
@@ -58,7 +58,6 @@ from lfx_photon._toolkit_schemas import (
     CreateOrGetSpaceArgs,
     CreateOrGetUserArgs,
     DeleteMessageArgs,
-    EditMessageArgs,
     GetAttachmentArgs,
     GetMessageArgs,
     GetSpaceArgs,
@@ -100,6 +99,18 @@ def _format_tool_error(error: Exception) -> str:
         }
         if error.idempotency_key:
             payload["idempotencyKey"] = error.idempotency_key
+    elif isinstance(error, SpacePendingError):
+        payload = {
+            "error": str(error),
+            "status": 202,
+            "code": "SPACE_CREATION_PENDING",
+            "idempotencyKey": error.idempotency_key,
+            "hint": (
+                "Photon is still creating this Space, so there is no space_id yet. Call create_or_get_space "
+                "again later with the same platform, participant_ids, and idempotency_key to get it, "
+                "or find it with list_spaces."
+            ),
+        }
     else:
         payload = {"error": str(error)}
     return json.dumps(payload, ensure_ascii=False)
@@ -109,7 +120,7 @@ class PhotonToolkitComponent(PhotonComponent):
     display_name = "Photon: Toolkit"
     description = (
         "All-in-one Photon messaging toolset for Langflow Agents. Enables 6 core tools by default "
-        "with 14 optional read/write actions in the Actions panel and a hard Read Only switch."
+        "with 13 optional read/write actions in the Actions panel and a hard Read Only switch."
     )
     documentation = "https://photon.codes/docs/beta/api-reference"
     name = "PhotonToolkitComponent"
@@ -141,7 +152,7 @@ class PhotonToolkitComponent(PhotonComponent):
             required=False,
             tool_mode=False,
             info=(
-                "When enabled, removes all 9 write/mutating tools at source and exposes only the "
+                "When enabled, removes all 8 write/mutating tools at source and exposes only the "
                 "11 strictly read-only GET tools (3 enabled by default)."
             ),
         ),
@@ -353,11 +364,10 @@ class PhotonToolkitComponent(PhotonComponent):
             ]
         )
 
-        # Optional write tools (6) — completely omitted when Read Only is enabled.
+        # Optional write tools (5) — completely omitted when Read Only is enabled.
         if not is_read_only:
             tools.extend(
                 [
-                    self._tool_edit_message(),
                     self._tool_delete_message(),
                     self._tool_mark_message_read(),
                     self._tool_set_space_typing(),
@@ -607,13 +617,13 @@ class PhotonToolkitComponent(PhotonComponent):
                 ordered = order_space_participants(platform, agent, participant_ids)
                 if not ordered:
                     raise ValueError("participant_ids must contain at least one valid user ID.")
-                return await call_project_operation_once(
+                return await create_or_get_space_once(
                     api_key,
                     project_id,
-                    "create_or_get_space",
-                    CreateOrGetSpaceInput,
+                    platform=platform,
+                    participant_ids=ordered,
+                    actor_id=str(agent["id"]) if agent else None,
                     key=idempotency_key,
-                    body={"platform": platform, "participantIds": ordered},
                 )
 
             return await self._run_tool(_call)
@@ -621,9 +631,10 @@ class PhotonToolkitComponent(PhotonComponent):
         return StructuredTool.from_function(
             name="create_or_get_space",
             description=(
-                "Find or create a direct or group Space on iMessage (2–1000, dedicated agent placed first), "
-                "SMS (2–9), Email (1–51), or WhatsApp / WhatsApp Business (2-party only). Automatically includes "
-                "the project's sending line when omitted. Not supported on Telegram."
+                "Find or create a direct or group Space on iMessage (2–1000), SMS (2–9), Email (1–51), or "
+                "WhatsApp / WhatsApp Business (2-party only). Automatically includes the project's sending line "
+                "when omitted. A new Space may still be in creation (SPACE_CREATION_PENDING): call again later "
+                "with the same idempotency_key. Not supported on Telegram."
             ),
             coroutine=_impl,
             args_schema=CreateOrGetSpaceArgs,
@@ -955,44 +966,8 @@ class PhotonToolkitComponent(PhotonComponent):
         )
 
     # ------------------------------------------------------------------
-    # Optional write tools (6)
+    # Optional write tools (5)
     # ------------------------------------------------------------------
-
-    def _tool_edit_message(self) -> StructuredTool:
-        async def _impl(
-            space_id: str,
-            parent_message_id: str,
-            text: str,
-            format: str = "plain",
-            sender_id: str | None = None,
-            idempotency_key: str | None = None,
-        ) -> str:
-            async def _call() -> dict[str, Any]:
-                api_key, project_id = await self._resolve_credentials()
-                clean_space = extract_prefixed_id(space_id, "pho_spc_")
-                resolved_sender = await self._resolve_sender_for_space(api_key, project_id, clean_space, sender_id)
-                body = {
-                    "spaceId": clean_space,
-                    "senderId": resolved_sender,
-                    "parentMessageId": parent_message_id,
-                    "content": {
-                        "type": "message.update",
-                        "content": {"type": "text", "format": format, "text": text},
-                    },
-                }
-                return await call_project_operation_once(
-                    api_key, project_id, "send_message", SendMessageInput, key=idempotency_key, body=body
-                )
-
-            return await self._run_tool(_call)
-
-        return StructuredTool.from_function(
-            name="edit_message",
-            description="Edit the text of a previously sent message (message.update).",
-            coroutine=_impl,
-            args_schema=EditMessageArgs,
-            tags=["edit_message"],
-        )
 
     def _tool_delete_message(self) -> StructuredTool:
         async def _impl(
@@ -1036,20 +1011,53 @@ class PhotonToolkitComponent(PhotonComponent):
         async def _impl(message_id: str, idempotency_key: str | None = None) -> str:
             async def _call() -> dict[str, Any]:
                 api_key, project_id = await self._resolve_credentials()
+                clean_message = extract_prefixed_id(message_id, "pho_msg_")
+                message = await call_project_operation(
+                    api_key, project_id, "get_message", GetMessageInput, path={"messageId": clean_message}
+                )
+                space = message.get("space") if isinstance(message, Mapping) else None
+                space_id = str(space.get("id") or "") if isinstance(space, Mapping) else ""
+                if not space_id:
+                    raise ValueError(f"Could not find the Space of message {clean_message}.")
+                received_by = message.get("receivedBy")
+                reader_id = str(received_by.get("id") or "") if isinstance(received_by, Mapping) else ""
+                if not reader_id:
+                    reader_id = await self._resolve_sender_for_space(api_key, project_id, space_id, None)
+                if message.get("platform") == "imessage":
+                    # iMessage reads a whole conversation: Photon marks the Space read for the reading line.
+                    marked = await call_project_operation_once(
+                        api_key,
+                        project_id,
+                        "mark_space_read",
+                        MarkSpaceReadInput,
+                        key=idempotency_key,
+                        required_fields=(),
+                        path={"spaceId": space_id},
+                        query={"actorId": reader_id},
+                    )
+                    return {"messageId": clean_message, "spaceId": space_id, "read": True, **marked}
+                # Other platforms read one message: a message.read Message that replies to it.
                 return await call_project_operation_once(
                     api_key,
                     project_id,
-                    "mark_message_read",
-                    MarkMessageReadInput,
+                    "send_message",
+                    SendMessageInput,
                     key=idempotency_key,
-                    path={"messageId": message_id},
+                    body={
+                        "spaceId": space_id,
+                        "senderId": reader_id,
+                        "parentMessageId": clean_message,
+                        "content": {"type": "message.read"},
+                    },
                 )
 
             return await self._run_tool(_call)
 
         return StructuredTool.from_function(
             name="mark_message_read",
-            description="Send a read receipt for an inbound Photon message.",
+            description=(
+                "Send a read receipt for an inbound Photon message. On iMessage this marks the whole Space read."
+            ),
             coroutine=_impl,
             args_schema=MarkMessageReadArgs,
             tags=["mark_message_read"],
@@ -1061,16 +1069,17 @@ class PhotonToolkitComponent(PhotonComponent):
                 api_key, project_id = await self._resolve_credentials()
                 clean_space = extract_prefixed_id(space_id, "pho_spc_")
                 resolved_sender = await self._resolve_sender_for_space(api_key, project_id, clean_space, sender_id)
-                # setSpaceTyping does NOT accept Idempotency-Key.
-                result = await call_project_operation(
+                return await call_project_operation_once(
                     api_key,
                     project_id,
-                    "set_space_typing",
-                    SetSpaceTypingInput,
-                    path={"spaceId": clean_space},
-                    body={"senderId": resolved_sender, "typing": typing},
+                    "send_message",
+                    SendMessageInput,
+                    body={
+                        "spaceId": clean_space,
+                        "senderId": resolved_sender,
+                        "content": {"type": "typing", "active": typing},
+                    },
                 )
-                return dict(result)
 
             return await self._run_tool(_call)
 
@@ -1088,16 +1097,13 @@ class PhotonToolkitComponent(PhotonComponent):
                 api_key, project_id = await self._resolve_credentials()
                 clean_space = extract_prefixed_id(space_id, "pho_spc_")
                 resolved_sender = await self._resolve_sender_for_space(api_key, project_id, clean_space, sender_id)
-                # shareSpaceProfile does NOT accept Idempotency-Key.
-                result = await call_project_operation(
+                return await call_project_operation_once(
                     api_key,
                     project_id,
-                    "share_space_profile",
-                    ShareSpaceProfileInput,
-                    path={"spaceId": clean_space},
-                    body={"senderId": resolved_sender},
+                    "send_message",
+                    SendMessageInput,
+                    body={"spaceId": clean_space, "senderId": resolved_sender, "content": {"type": "profile"}},
                 )
-                return dict(result)
 
             return await self._run_tool(_call)
 
@@ -1120,8 +1126,9 @@ class PhotonToolkitComponent(PhotonComponent):
             async def _call() -> dict[str, Any]:
                 if clear and preset and preset != "none":
                     raise ValueError("Pass either a built-in preset or clear=True, not both.")
+                background: dict[str, Any] | None
                 if clear or preset == "none":
-                    background: dict[str, Any] = {"type": "none"}
+                    background = None
                 elif preset in SPACE_BACKGROUND_PRESETS:
                     background = {"type": "preset", "preset": preset}
                 else:
@@ -1132,14 +1139,18 @@ class PhotonToolkitComponent(PhotonComponent):
                 api_key, project_id = await self._resolve_credentials()
                 clean_space = extract_prefixed_id(space_id, "pho_spc_")
                 resolved_sender = await self._resolve_sender_for_space(api_key, project_id, clean_space, sender_id)
-                body = {
-                    "spaceId": clean_space,
-                    "senderId": resolved_sender,
-                    "content": {"type": "space.background.update", "background": background},
-                }
-                return await call_project_operation_once(
-                    api_key, project_id, "send_message", SendMessageInput, key=idempotency_key, body=body
+                result = await call_project_operation_once(
+                    api_key,
+                    project_id,
+                    "update_space",
+                    UpdateSpaceInput,
+                    key=idempotency_key,
+                    required_fields=(),
+                    path={"spaceId": clean_space},
+                    query={"actorId": resolved_sender},
+                    body={"background": background},
                 )
+                return {"spaceId": clean_space, "background": background, "accepted": True, **result}
 
             return await self._run_tool(_call)
 
@@ -1147,7 +1158,8 @@ class PhotonToolkitComponent(PhotonComponent):
             name="set_chat_background",
             description=(
                 "Set a Space's chat background to one of Photon's 24 built-in presets or clear it "
-                "(clear=True / preset='none'). Does not accept local image files or external URLs."
+                "(clear=True / preset='none'). Photon applies it in the background. "
+                "Does not accept local image files or external URLs."
             ),
             coroutine=_impl,
             args_schema=SetChatBackgroundArgs,

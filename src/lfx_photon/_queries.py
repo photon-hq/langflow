@@ -14,7 +14,7 @@ from lfx_photon._base import (
     unwrap_secret,
 )
 
-CONTROL_CONTENT_TYPES: frozenset[str] = frozenset({"message.read", "space.typing.update"})
+CONTROL_CONTENT_TYPES: frozenset[str] = frozenset({"message.read", "typing", "space.typing.update"})
 
 
 async def build_messages_query(
@@ -39,7 +39,7 @@ async def build_messages_query(
     time_zone: Any = None,
     preferred_from: Any = None,
 ) -> dict[str, Any]:
-    """Build and validate a Photon listMessages / countMessages query dict per OpenAPI v0.10.0."""
+    """Build and validate a Photon listMessages / countMessages query dict per OpenAPI v0.12.0."""
     clean_space = extract_prefixed_id(space_id, "pho_spc_")
     clean_perspective = extract_prefixed_id(perspective_user_id, "pho_usr_")
     clean_resource = unwrap_secret(resource_id)
@@ -208,7 +208,7 @@ def build_users_query(
 
 
 def filter_control_messages(page: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop message.read and space.typing.update control records from a message page."""
+    """Drop message.read and typing (or legacy space.typing.update) control records from a message page."""
     raw_items = page.get("items")
     if not isinstance(raw_items, list):
         return dict(page)

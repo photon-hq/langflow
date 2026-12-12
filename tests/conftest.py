@@ -21,7 +21,7 @@ class RecordedCall:
 
 @dataclass
 class FakePhotonState:
-    """In-memory fake Photon client that validates inputs with real photonhq-api 0.10.0 models."""
+    """In-memory fake Photon client that validates inputs with real photonhq-api 0.12.0 models."""
 
     calls: list[RecordedCall] = field(default_factory=list)
     handlers: dict[tuple[str, str], Handler] = field(default_factory=dict)

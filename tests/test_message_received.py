@@ -119,6 +119,7 @@ async def test_rejects_malformed_non_received_and_control_events() -> None:
         _make_event(status="dispatched"),
         _make_event(content={"type": "message.read", "messageId": "pho_msg_0"}),
         _make_event(content={"type": "space.typing.update", "typing": True}),
+        _make_event(content={"type": "typing", "active": True}),
         Data(data={"type": "message.received", "data": {"object": {"id": "pho_msg_1", "status": "received"}}}),
     ]
     for payload in cases:

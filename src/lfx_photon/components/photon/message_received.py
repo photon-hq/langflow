@@ -16,7 +16,7 @@ from lfx.utils.constants import MESSAGE_SENDER_NAME_USER, MESSAGE_SENDER_USER
 from lfx_photon._base import PLATFORMS
 from lfx_photon._memory import store_deduplicated_message
 
-CONTROL_CONTENT_TYPES: frozenset[str] = frozenset({"message.read", "space.typing.update"})
+CONTROL_CONTENT_TYPES: frozenset[str] = frozenset({"message.read", "typing", "space.typing.update"})
 
 CONTENT_TYPES: list[str] = [
     "text",
@@ -26,11 +26,10 @@ CONTENT_TYPES: list[str] = [
     "reaction",
     "poll",
     "poll.vote",
-    "poll.update",
     "message.update",
     "message.delete",
-    "space.participants.update",
     "space.background.update",
+    "profile",
     "space.profile.share",
 ]
 
