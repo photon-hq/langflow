@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from lfx.io import DropdownInput, FileInput, MessageTextInput, MultilineInput, Output
 from lfx.schema.data import Data
-from photon_api.rpc_generated import SendMessageInput
+from photon_api.v2026_07_01.rpc_generated import SendMessageInput
 
 from lfx_photon._base import (
     TEXT_FORMATS,

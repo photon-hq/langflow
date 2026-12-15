@@ -8,7 +8,7 @@ from typing import Any
 from lfx.io import DropdownInput, HandleInput, MultilineInput, Output
 from lfx.schema.data import Data
 from lfx.utils.constants import MESSAGE_SENDER_AI, MESSAGE_SENDER_NAME_AI
-from photon_api.rpc_generated import SendMessageInput
+from photon_api.v2026_07_01.rpc_generated import SendMessageInput
 
 from lfx_photon._base import (
     TEXT_FORMATS,

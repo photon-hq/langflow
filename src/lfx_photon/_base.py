@@ -29,8 +29,9 @@ from lfx.services.deps import get_variable_service, session_scope
 from lfx.services.variable.exceptions import VariableNotFoundError
 from lfx.services.variable.request_scope import get_active_request_variables, is_env_fallback_disabled
 from lfx.utils.env_var_security import safe_getenv
-from photon_api import ApiError, AsyncPhoton, ResponseValidationError, TransportError, UploadFile
-from photon_api.rpc_generated import (
+from photon_api import ApiError, ApiVersionError, ResponseValidationError, TransportError, UploadFile
+from photon_api.v2026_07_01 import AsyncPhoton
+from photon_api.v2026_07_01.rpc_generated import (
     CreateOrGetSpaceInput,
     CreateOrGetUserInput,
     GetSpaceInput,
@@ -58,9 +59,9 @@ RESOURCE_PAGE_SIZE = 200
 SPACE_DROPDOWN_PAGE_SIZE = 50
 MAX_PAGINATION_PAGES = 50
 
-# Write operations whose Photon 0.10.0 input models accept Idempotency-Key.
+# Write operations whose Photon 0.13.0 (API 2026-07-01) input models accept Idempotency-Key.
 KEYED_WRITE_OPERATIONS: frozenset[str] = frozenset(
-    {"send_message", "upload_attachment", "create_or_get_space", "mark_message_read"}
+    {"send_message", "upload_attachment", "create_or_get_space", "mark_space_read", "update_space"}
 )
 
 
@@ -89,6 +90,14 @@ class UnknownOutcomeError(ValueError):
     """Photon may have handled the request, but timed out, disconnected, or returned 5xx."""
 
     def __init__(self, message: str, *, idempotency_key: str | None = None) -> None:
+        super().__init__(message)
+        self.idempotency_key = idempotency_key
+
+
+class SpacePendingError(ValueError):
+    """Photon accepted a new Space (202 with no body) and is still creating it, so it has no ID yet."""
+
+    def __init__(self, message: str, *, idempotency_key: str) -> None:
         super().__init__(message)
         self.idempotency_key = idempotency_key
 
@@ -230,6 +239,25 @@ async def _run_sdk_call(coro: Any) -> Any:
             request_id=error.request_id,
             headers=error.headers,
         ) from None
+    except ApiVersionError as error:
+        if error.origin.kind == "http":
+            http_error = error.origin.error
+            formatted, code, detail = format_api_error(http_error)
+            raise PhotonAPIError(
+                formatted,
+                status=http_error.status,
+                code=code or error.code,
+                detail=detail,
+                request_id=http_error.request_id,
+                headers=http_error.headers,
+            ) from None
+        status = 410 if error.code == "RETIRED_API_VERSION" else 400
+        raise PhotonAPIError(
+            f"Photon API HTTP {status} ({error.code}): {str(error).rstrip('.')}.",
+            status=status,
+            code=error.code,
+            detail=str(error),
+        ) from None
     except TransportError:
         raise UnknownOutcomeError(f"Cannot reach Photon at {api_base_url()}, or the request timed out.") from None
     except ResponseValidationError as error:
@@ -274,7 +302,11 @@ async def call_project_operation_once(
     required_fields: Sequence[str] = ("id",),
     **request: Any,
 ) -> dict[str, Any]:
-    """Run a keyed write operation with Idempotency-Key and append local idempotencyKey."""
+    """Run a keyed write operation with Idempotency-Key and append local idempotencyKey.
+
+    Pass ``required_fields=()`` for operations that may answer ``202`` / ``204`` with no body;
+    an empty response then returns only ``{"idempotencyKey": ...}``.
+    """
     if operation not in KEYED_WRITE_OPERATIONS:
         raise ValueError(f"Operation {operation!r} does not accept Idempotency-Key.")
     idempotency_key = (key or "").strip() or str(uuid4())
@@ -295,6 +327,8 @@ async def call_project_operation_once(
             f"{error} Photon may have handled this request; retry with idempotencyKey {reported_retry_key}.",
             idempotency_key=reported_retry_key,
         ) from None
+    if result is None and not required_fields:
+        return {"idempotencyKey": idempotency_key}
     if not isinstance(result, dict):
         raise UnknownOutcomeError(
             f"Unexpected Photon response type for {operation}: {type(result).__name__}. "
@@ -628,7 +662,10 @@ def order_space_participants(
     agent_user: Mapping[str, Any] | None,
     participant_ids: Sequence[str],
 ) -> list[str]:
-    """Deduplicate participant IDs, placing the dedicated/own agent first (required on iMessage)."""
+    """Deduplicate participant IDs and add the sending agent when missing.
+
+    Photon API 2026-07-01 ignores participant order; ``actorId`` selects the line that creates the Space.
+    """
     ordered: list[str] = []
     agent_id = str(agent_user.get("id") or "") if agent_user else ""
     if agent_id and (
@@ -640,6 +677,47 @@ def order_space_participants(
         if clean and clean not in ordered:
             ordered.append(clean)
     return ordered
+
+
+async def create_or_get_space_once(
+    api_key: str,
+    project_id: str,
+    *,
+    platform: str,
+    participant_ids: Sequence[str],
+    actor_id: str | None = None,
+    key: str | None = None,
+    retry_key: str | None = None,
+) -> dict[str, Any]:
+    """Create or get a Space with Idempotency-Key, passing the creating line as ``actorId``.
+
+    Photon answers ``202`` with no body while it creates a new Space in the background, and caches
+    that ``202`` response for the same ``Idempotency-Key``. There is no Space ID to use yet, so
+    this raises :class:`SpacePendingError`; callers should look up the Space via ``list_spaces``
+    (or the ``space.created`` webhook) instead of replaying the same key.
+    """
+    request: dict[str, Any] = {"body": {"platform": platform, "participantIds": list(participant_ids)}}
+    if actor_id:
+        request["query"] = {"actorId": actor_id}
+    space = await call_project_operation_once(
+        api_key,
+        project_id,
+        "create_or_get_space",
+        CreateOrGetSpaceInput,
+        key=key,
+        retry_key=retry_key,
+        required_fields=(),
+        **request,
+    )
+    if not space.get("id"):
+        retry = (retry_key or "").strip() or str(space["idempotencyKey"])
+        raise SpacePendingError(
+            "Photon accepted the Space and is creating it in the background, so it has no ID yet "
+            f"(idempotencyKey {retry}). Do not replay the same Idempotency-Key (it will keep returning 202); "
+            "check list_spaces or the space.created webhook, then send to the Space ID once it exists.",
+            idempotency_key=retry,
+        )
+    return space
 
 
 async def resolve_send_target(
@@ -699,15 +777,14 @@ async def resolve_send_target(
     if not isinstance(recipient, dict) or not recipient.get("id"):
         raise ValueError(f"Could not resolve recipient {to_handle!r} on {platform}.")
     participants = order_space_participants(platform, sender, [str(sender["id"]), str(recipient["id"])])
-    space_key = derive_sub_key(idempotency_key, "space")
-    space = await call_project_operation_once(
+    space = await create_or_get_space_once(
         api_key,
         project_id,
-        "create_or_get_space",
-        CreateOrGetSpaceInput,
-        key=space_key,
+        platform=platform,
+        participant_ids=participants,
+        actor_id=str(sender["id"]),
+        key=derive_sub_key(idempotency_key, "space"),
         retry_key=idempotency_key,
-        body={"platform": platform, "participantIds": participants},
     )
     return str(space["id"]), str(sender["id"]), platform
 
@@ -806,7 +883,7 @@ async def upload_file_attachment(
     idempotency_key: str,
     retry_key: str | None = None,
 ) -> dict[str, Any]:
-    """Upload raw bytes to Photon using photonhq-api 0.10.0 UploadFile and Idempotency-Key."""
+    """Upload raw bytes to Photon using photonhq-api UploadFile and Idempotency-Key."""
     content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
     filename = Path(path).name or "attachment"
     upload = UploadFile(data=data, content_type=content_type, filename=filename)
