@@ -23,7 +23,7 @@ from lfx.services.variable.request_scope import (
     reset_request_variables,
 )
 from photon_api import UploadFile
-from photon_api.rpc_generated import CreateOrGetUserInput, GetMessageInput, SendMessageInput
+from photon_api.v2026_07_01.rpc_generated import CreateOrGetUserInput, GetMessageInput, SendMessageInput
 from pydantic import SecretStr
 
 from lfx_photon._base import (
@@ -44,6 +44,7 @@ from lfx_photon.components.photon.send_attachment import PhotonSendAttachmentCom
 from lfx_photon.components.photon.send_message import PhotonSendMessageComponent
 from tests.conftest import (
     make_api_error,
+    make_api_version_error,
     make_response_validation_error,
     make_transport_error,
     patch_photon,
@@ -602,6 +603,25 @@ async def test_idempotency_key_casing_and_error_formatting(monkeypatch: pytest.M
             },
         )
 
+    # 4xx ApiVersionError (400 INVALID_API_VERSION / 410 RETIRED_API_VERSION) unwraps to PhotonAPIError.
+    for status, err_code, detail in (
+        (400, "INVALID_API_VERSION", "Unknown API version 2025-01-01"),
+        (410, "RETIRED_API_VERSION", "API version 2026-07-01 has been retired"),
+    ):
+        err = make_api_version_error(status, code=err_code, detail=detail)
+
+        def _raise_ver(_op: str, _p: Any, exc: Exception = err) -> Any:
+            raise exc
+
+        state.on("projects", "get_message", _raise_ver)
+        with pytest.raises(PhotonAPIError, match=rf"^Photon API HTTP {status} \({err_code}\): {detail}\.$") as ver_exc:
+            await call_project_operation(
+                "pho_sk_test", "pho_prj_1", "get_message", GetMessageInput, path={"messageId": "pho_msg_1"}
+            )
+        assert ver_exc.value.status == status
+        assert ver_exc.value.code == err_code
+        assert ver_exc.value.request_id == "req_ver"
+
     # 5xx / transport timeout includes retry idempotencyKey.
     state.on("projects", "send_message", lambda _op, _p: (_ for _ in ()).throw(make_transport_error()))
     with pytest.raises(UnknownOutcomeError, match="idem-retry-1") as exc_info:
@@ -806,7 +826,7 @@ async def test_send_message_from_to_stops_while_new_space_is_pending(monkeypatch
         "create_or_get_user",
         lambda _op, _p: {"id": "pho_usr_recip", "kind": "person", "platform": "imessage", "handle": "+14155550199"},
     )
-    # photonhq-api 0.12.0 returns None when Photon answers 202 with no body.
+    # photonhq-api 0.13.0 returns None when Photon answers 202 with no body.
     state.on("projects", "create_or_get_space", lambda _op, _p: None)
 
     comp = PhotonSendMessageComponent()
@@ -821,6 +841,8 @@ async def test_send_message_from_to_stops_while_new_space_is_pending(monkeypatch
     with pytest.raises(SpacePendingError, match="msg-im-pending") as excinfo:
         await comp.photon_send_message()
     assert excinfo.value.idempotency_key == "msg-im-pending"
+    assert "Do not replay the same Idempotency-Key" in str(excinfo.value)
+    assert "list_spaces" in str(excinfo.value)
     assert not any(c.operation == "send_message" for c in state.calls)
 
 

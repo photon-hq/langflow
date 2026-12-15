@@ -6,7 +6,7 @@ Official Langflow extension bundle for [Photon](https://photon.codes) messaging 
 
 - **Python**: `>=3.11,<3.15` (Python 3.11–3.14)
 - **Langflow**: `1.13.x` (`lfx>=1.13.0,<2.0.0`)
-- **Photon Python SDK**: `photonhq-api>=0.12.0,<0.13` (installed automatically)
+- **Photon Python SDK**: `photonhq-api>=0.13.0,<0.14` (installed automatically)
 
 ## Installation
 
@@ -109,7 +109,7 @@ Toggle these on individually in the **Actions** panel when needed:
 | `share_contact_profile` | Share the sending line's contact name and avatar profile with a `Space` (a `profile` message). |
 | `set_chat_background` | Set a `Space` background to one of Photon's 24 built-in presets (e.g. `skyDusk`, `auroraGreen`, `colorIce`) or clear it (`clear=True` / `preset="none"`) through `updateSpace`. Photon applies it in the background and reports the outcome as `space.updated` / `space.update.failed` webhook events. Supports optional `idempotency_key`. |
 
-`edit_message` was removed in `0.2.0`: Photon API `2026-07-01` (`photonhq-api` `0.12.0`) no longer accepts `message.update` content on `sendMessage` and has no public operation that edits a sent message.
+`edit_message` was removed in `0.2.0`: Photon API `2026-07-01` (`photonhq-api` `0.13.0`) no longer accepts `message.update` content on `sendMessage` and has no public operation that edits a sent message.
 
 ### Read Only mode, Actions panel, and HITL safety
 
@@ -158,8 +158,8 @@ For inbound image or attachment processing (e.g. vision), wire **Photon: Message
 
 ## Channel notes
 
-- **Telegram**: Photon does not support proactive `create_or_get_user` or `create_or_get_space` on Telegram (`OPERATION_UNAVAILABLE`). Wait for the contact to message your Telegram bot first, then send using the existing `Space` ID (from `list_spaces` or `message.received`).
-- **New Spaces (`From` + `To` and `create_or_get_space`)**: When Photon must create a new `Space`, it may accept the request and create the `Space` in the background (`202` with no body), so there is no `Space` ID yet. **Photon: Send Message** and **Photon: Send Attachment** then stop without sending and name the `idempotencyKey` to retry with: set it as **Idempotency Key** and run the flow again to send once the `Space` exists. `create_or_get_space` returns `{"status": 202, "code": "SPACE_CREATION_PENDING", "idempotencyKey": ...}`; call it again later with the same `platform`, `participant_ids`, and `idempotency_key` (or find the `Space` with `list_spaces`).
+- **Telegram**: Photon does not support `create_or_get_user` on Telegram and cannot start new Telegram chats proactively (`OPERATION_UNAVAILABLE`; `create_or_get_space` only resolves an existing 1-on-1 chat after the person has messaged the bot). Wait for the contact to message your Telegram bot first, then send using the existing `Space` ID (from `list_spaces` or `message.received`).
+- **New Spaces (`From` + `To` and `create_or_get_space`)**: When Photon must create a new `Space`, it may accept the request and create the `Space` in the background (`202` with no body), so there is no `Space` ID yet. Because Photon caches that `202` response for the same `Idempotency-Key`, replaying the same key will keep returning `202` rather than the created `Space`. **Photon: Send Message** and **Photon: Send Attachment** stop without sending; wait for the `Space` to appear in `list_spaces` (or the `space.created` webhook), then send to that `Space` ID directly. `create_or_get_space` returns `{"status": 202, "code": "SPACE_CREATION_PENDING", "idempotencyKey": ...}`; do not replay the same `idempotency_key`—find the created `Space` with `list_spaces` (or `space.created`).
 - **Shared lines**: On shared iMessage/WhatsApp lines, the recipient must message the line first before outbound sends are allowed (`SHARED_LINE_INBOUND_REQUIRED` / `SPACE_NOT_SENDABLE`).
 - **`list_messages` query modes**: When querying by `space_id` without `resource_id` (or with `perspective_user_id`), Photon runs in user-perspective mode and does not allow combining `platform`, time bounds (`created_since`, `created_before`, `updated_since`, `updated_before`), or `order_by="updated_at"`. `perspective_user_id` and `resource_id` are mutually exclusive—to combine `space_id` with platform/time filters or `exclude_content_types`, remove `perspective_user_id` and pass `resource_id` instead.
 

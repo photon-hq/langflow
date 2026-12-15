@@ -6,7 +6,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from photon_api import ApiError, ResponseValidationError, TransportError
+from photon_api import (
+    ApiError,
+    ApiVersionError,
+    ApiVersionRetiredError,
+    HttpApiVersionErrorOrigin,
+    InvalidApiVersionError,
+    ResponseValidationError,
+    TransportError,
+)
 
 Handler = Callable[[str, Any], Any]
 
@@ -21,7 +29,7 @@ class RecordedCall:
 
 @dataclass
 class FakePhotonState:
-    """In-memory fake Photon client that validates inputs with real photonhq-api 0.12.0 models."""
+    """In-memory fake Photon client that validates inputs with real photonhq-api 0.13.0 models."""
 
     calls: list[RecordedCall] = field(default_factory=list)
     handlers: dict[tuple[str, str], Handler] = field(default_factory=dict)
@@ -58,7 +66,7 @@ class _FakeNamespace:
 
 
 class FakeAsyncPhoton:
-    """Drop-in replacement for photon_api.AsyncPhoton in unit tests."""
+    """Drop-in replacement for photon_api.v2026_07_01.AsyncPhoton in unit tests."""
 
     def __init__(self, state: FakePhotonState, *, base_url: str, headers: dict[str, str]) -> None:
         self._state = state
@@ -110,6 +118,32 @@ def make_api_error(
         raw_body="",
         operation_id=operation_id,
         request_id=request_id,
+    )
+
+
+def make_api_version_error(
+    status: int,
+    *,
+    code: str,
+    detail: str,
+    requested: str = "2026-07-01",
+    supported_versions: tuple[str, ...] = ("2026-07-01",),
+    operation_id: str = "listSpaces",
+    request_id: str | None = "req_ver",
+) -> ApiVersionError:
+    http_error = make_api_error(
+        status,
+        code=code,
+        detail=detail,
+        operation_id=operation_id,
+        request_id=request_id,
+    )
+    cls: type[ApiVersionError] = ApiVersionRetiredError if code == "RETIRED_API_VERSION" else InvalidApiVersionError
+    return cls(
+        detail,
+        requested=requested,
+        supported_versions=supported_versions,
+        origin=HttpApiVersionErrorOrigin(error=http_error),
     )
 
 

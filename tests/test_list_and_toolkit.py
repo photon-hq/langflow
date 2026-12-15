@@ -781,7 +781,7 @@ async def test_toolkit_create_or_get_space_reports_pending_creation(monkeypatch:
             ]
         },
     )
-    # photonhq-api 0.12.0 returns None when Photon answers 202 with no body.
+    # photonhq-api 0.13.0 returns None when Photon answers 202 with no body.
     state.on("projects", "create_or_get_space", lambda _op, _p: None)
 
     comp = PhotonToolkitComponent()
@@ -794,16 +794,17 @@ async def test_toolkit_create_or_get_space_reports_pending_creation(monkeypatch:
     assert pending["status"] == 202
     assert pending["code"] == "SPACE_CREATION_PENDING"
     assert pending["idempotencyKey"] == "space-key-1"
-    assert "same platform, participant_ids, and idempotency_key" in pending["hint"]
+    assert "Do not replay the same idempotency_key" in pending["hint"]
+    assert "list_spaces" in pending["hint"]
 
-    # Without a key, the generated key is reported so the retry reuses it.
+    # Without a key, the generated key is reported for correlation.
     pending_auto = json.loads(await tools["create_or_get_space"].ainvoke(args))
     assert pending_auto["idempotencyKey"] == state.calls[-1].dumped["headers"]["Idempotency-Key"]
 
-    # Retrying with the same key returns the Space once Photon has created it.
-    state.on("projects", "create_or_get_space", lambda _op, _p: {"id": "pho_spc_new", "platform": "imessage"})
-    done = json.loads(await tools["create_or_get_space"].ainvoke({**args, "idempotency_key": "space-key-1"}))
-    assert done == {"id": "pho_spc_new", "platform": "imessage", "idempotencyKey": "space-key-1"}
+    # Once Photon finishes creating the Space, list_spaces returns it (do not replay the 202 key).
+    state.on("projects", "list_spaces", lambda _op, _p: {"items": [{"id": "pho_spc_new", "platform": "imessage"}]})
+    found = json.loads(await tools["list_spaces"].ainvoke({"platform": "imessage", "participant_id": "pho_usr_p1"}))
+    assert found == {"items": [{"id": "pho_spc_new", "platform": "imessage"}]}
 
 
 @pytest.mark.asyncio

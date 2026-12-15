@@ -80,7 +80,8 @@ NON_RETRYABLE_ERROR_HINTS: dict[str, str] = {
     ),
     "OPERATION_UNAVAILABLE": (
         "Do not retry. This platform does not support this operation (for example, Telegram does not allow "
-        "creating users or spaces proactively; wait for the user to message first and use their existing space_id)."
+        "creating users or starting new spaces proactively; wait for the user to message first and use "
+        "their existing space_id)."
     ),
     "UNSUPPORTED_CONTENT": (
         "Do not retry with the same content type. This channel does not support that content; send plain text instead."
@@ -243,8 +244,9 @@ class CreateOrGetSpaceArgs(BaseModel):
     idempotency_key: str | None = Field(
         default=None,
         description=(
-            "Optional idempotencyKey returned by an earlier ambiguous or pending (SPACE_CREATION_PENDING) "
-            "create_or_get_space call. Reuse it only when retrying that exact same space creation."
+            "Optional idempotencyKey returned by an earlier ambiguous (timeout/5xx) create_or_get_space call. "
+            "Reuse it only when retrying an uncertain failure; after SPACE_CREATION_PENDING (202), "
+            "do not replay the same key—use list_spaces to find the Space once created."
         ),
     )
 

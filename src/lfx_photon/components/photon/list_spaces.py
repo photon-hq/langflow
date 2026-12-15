@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from lfx.io import DropdownInput, IntInput, MessageTextInput, Output
 from lfx.schema.data import Data
-from photon_api.rpc_generated import ListSpacesInput
+from photon_api.v2026_07_01.rpc_generated import ListSpacesInput
 
 from lfx_photon._base import PLATFORMS, PhotonComponent, unwrap_secret
 from lfx_photon._queries import build_spaces_query

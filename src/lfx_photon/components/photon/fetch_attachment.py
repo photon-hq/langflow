@@ -13,7 +13,7 @@ from lfx.io import MessageTextInput, Output
 from lfx.schema.data import Data
 from lfx.schema.message import Message
 from lfx.services.deps import get_settings_service, get_storage_service
-from photon_api.rpc_generated import DownloadAttachmentInput, GetAttachmentInput
+from photon_api.v2026_07_01.rpc_generated import DownloadAttachmentInput, GetAttachmentInput
 
 from lfx_photon._base import PhotonComponent, unwrap_secret
 

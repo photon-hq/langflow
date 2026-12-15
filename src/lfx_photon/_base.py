@@ -29,8 +29,9 @@ from lfx.services.deps import get_variable_service, session_scope
 from lfx.services.variable.exceptions import VariableNotFoundError
 from lfx.services.variable.request_scope import get_active_request_variables, is_env_fallback_disabled
 from lfx.utils.env_var_security import safe_getenv
-from photon_api import ApiError, AsyncPhoton, ResponseValidationError, TransportError, UploadFile
-from photon_api.rpc_generated import (
+from photon_api import ApiError, ApiVersionError, ResponseValidationError, TransportError, UploadFile
+from photon_api.v2026_07_01 import AsyncPhoton
+from photon_api.v2026_07_01.rpc_generated import (
     CreateOrGetSpaceInput,
     CreateOrGetUserInput,
     GetSpaceInput,
@@ -58,7 +59,7 @@ RESOURCE_PAGE_SIZE = 200
 SPACE_DROPDOWN_PAGE_SIZE = 50
 MAX_PAGINATION_PAGES = 50
 
-# Write operations whose Photon 0.12.0 input models accept Idempotency-Key.
+# Write operations whose Photon 0.13.0 (API 2026-07-01) input models accept Idempotency-Key.
 KEYED_WRITE_OPERATIONS: frozenset[str] = frozenset(
     {"send_message", "upload_attachment", "create_or_get_space", "mark_space_read", "update_space"}
 )
@@ -237,6 +238,25 @@ async def _run_sdk_call(coro: Any) -> Any:
             detail=detail,
             request_id=error.request_id,
             headers=error.headers,
+        ) from None
+    except ApiVersionError as error:
+        if error.origin.kind == "http":
+            http_error = error.origin.error
+            formatted, code, detail = format_api_error(http_error)
+            raise PhotonAPIError(
+                formatted,
+                status=http_error.status,
+                code=code or error.code,
+                detail=detail,
+                request_id=http_error.request_id,
+                headers=http_error.headers,
+            ) from None
+        status = 410 if error.code == "RETIRED_API_VERSION" else 400
+        raise PhotonAPIError(
+            f"Photon API HTTP {status} ({error.code}): {str(error).rstrip('.')}.",
+            status=status,
+            code=error.code,
+            detail=str(error),
         ) from None
     except TransportError:
         raise UnknownOutcomeError(f"Cannot reach Photon at {api_base_url()}, or the request timed out.") from None
@@ -644,7 +664,7 @@ def order_space_participants(
 ) -> list[str]:
     """Deduplicate participant IDs and add the sending agent when missing.
 
-    Photon 0.12.0 ignores participant order; ``actorId`` selects the line that creates the Space.
+    Photon API 2026-07-01 ignores participant order; ``actorId`` selects the line that creates the Space.
     """
     ordered: list[str] = []
     agent_id = str(agent_user.get("id") or "") if agent_user else ""
@@ -671,9 +691,10 @@ async def create_or_get_space_once(
 ) -> dict[str, Any]:
     """Create or get a Space with Idempotency-Key, passing the creating line as ``actorId``.
 
-    Photon answers ``202`` with no body while it creates a new Space in the background. There is
-    no Space ID to use yet, so this raises :class:`SpacePendingError` with the key to retry with;
-    a retry with the same key and input returns the Space once it exists.
+    Photon answers ``202`` with no body while it creates a new Space in the background, and caches
+    that ``202`` response for the same ``Idempotency-Key``. There is no Space ID to use yet, so
+    this raises :class:`SpacePendingError`; callers should look up the Space via ``list_spaces``
+    (or the ``space.created`` webhook) instead of replaying the same key.
     """
     request: dict[str, Any] = {"body": {"platform": platform, "participantIds": list(participant_ids)}}
     if actor_id:
@@ -691,8 +712,9 @@ async def create_or_get_space_once(
     if not space.get("id"):
         retry = (retry_key or "").strip() or str(space["idempotencyKey"])
         raise SpacePendingError(
-            "Photon accepted the Space and is creating it in the background, so it has no ID yet. "
-            f"Retry with idempotencyKey {retry} to get it once it exists.",
+            "Photon accepted the Space and is creating it in the background, so it has no ID yet "
+            f"(idempotencyKey {retry}). Do not replay the same Idempotency-Key (it will keep returning 202); "
+            "check list_spaces or the space.created webhook, then send to the Space ID once it exists.",
             idempotency_key=retry,
         )
     return space

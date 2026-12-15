@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.tools import StructuredTool
 from lfx.io import BoolInput, DropdownInput, Output, StrInput
 from lfx.schema.data import Data
-from photon_api.rpc_generated import (
+from photon_api.v2026_07_01.rpc_generated import (
     CountMessagesInput,
     CountSpacesInput,
     CountUsersInput,
@@ -106,9 +106,9 @@ def _format_tool_error(error: Exception) -> str:
             "code": "SPACE_CREATION_PENDING",
             "idempotencyKey": error.idempotency_key,
             "hint": (
-                "Photon is still creating this Space, so there is no space_id yet. Call create_or_get_space "
-                "again later with the same platform, participant_ids, and idempotency_key to get it, "
-                "or find it with list_spaces."
+                "Photon accepted this Space and is creating it in the background, so there is no space_id yet. "
+                "Do not replay the same idempotency_key (it will continue returning 202). "
+                "Wait briefly and call list_spaces (or watch the space.created webhook) to find the Space ID."
             ),
         }
     else:
@@ -633,8 +633,9 @@ class PhotonToolkitComponent(PhotonComponent):
             description=(
                 "Find or create a direct or group Space on iMessage (2–1000), SMS (2–9), Email (1–51), or "
                 "WhatsApp / WhatsApp Business (2-party only). Automatically includes the project's sending line "
-                "when omitted. A new Space may still be in creation (SPACE_CREATION_PENDING): call again later "
-                "with the same idempotency_key. Not supported on Telegram."
+                "when omitted. A new Space may be created asynchronously (SPACE_CREATION_PENDING): do not replay "
+                "the same idempotency_key; check list_spaces once it is ready. Not supported for proactive "
+                "Telegram chats."
             ),
             coroutine=_impl,
             args_schema=CreateOrGetSpaceArgs,

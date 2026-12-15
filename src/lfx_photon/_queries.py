@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from photon_api.rpc_generated import GetSpaceInput
+from photon_api.v2026_07_01.rpc_generated import GetSpaceInput
 
 from lfx_photon._base import (
     call_project_operation,
@@ -39,7 +39,7 @@ async def build_messages_query(
     time_zone: Any = None,
     preferred_from: Any = None,
 ) -> dict[str, Any]:
-    """Build and validate a Photon listMessages / countMessages query dict per OpenAPI v0.12.0."""
+    """Build and validate a Photon listMessages / countMessages query dict per API 2026-07-01."""
     clean_space = extract_prefixed_id(space_id, "pho_spc_")
     clean_perspective = extract_prefixed_id(perspective_user_id, "pho_usr_")
     clean_resource = unwrap_secret(resource_id)
