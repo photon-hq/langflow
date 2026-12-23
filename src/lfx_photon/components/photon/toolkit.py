@@ -1024,40 +1024,24 @@ class PhotonToolkitComponent(PhotonComponent):
                 reader_id = str(received_by.get("id") or "") if isinstance(received_by, Mapping) else ""
                 if not reader_id:
                     reader_id = await self._resolve_sender_for_space(api_key, project_id, space_id, None)
-                if message.get("platform") == "imessage":
-                    # iMessage reads a whole conversation: Photon marks the Space read for the reading line.
-                    marked = await call_project_operation_once(
-                        api_key,
-                        project_id,
-                        "mark_space_read",
-                        MarkSpaceReadInput,
-                        key=idempotency_key,
-                        required_fields=(),
-                        path={"spaceId": space_id},
-                        query={"actorId": reader_id},
-                    )
-                    return {"messageId": clean_message, "spaceId": space_id, "read": True, **marked}
-                # Other platforms read one message: a message.read Message that replies to it.
-                return await call_project_operation_once(
+                marked = await call_project_operation_once(
                     api_key,
                     project_id,
-                    "send_message",
-                    SendMessageInput,
+                    "mark_space_read",
+                    MarkSpaceReadInput,
                     key=idempotency_key,
-                    body={
-                        "spaceId": space_id,
-                        "senderId": reader_id,
-                        "parentMessageId": clean_message,
-                        "content": {"type": "message.read"},
-                    },
+                    required_fields=(),
+                    path={"spaceId": space_id},
+                    query={"actorId": reader_id},
                 )
+                return {"messageId": clean_message, "spaceId": space_id, "read": True, **marked}
 
             return await self._run_tool(_call)
 
         return StructuredTool.from_function(
             name="mark_message_read",
             description=(
-                "Send a read receipt for an inbound Photon message. On iMessage this marks the whole Space read."
+                "Mark the Space of an inbound Photon message read. This marks the whole Space, not only that message."
             ),
             coroutine=_impl,
             args_schema=MarkMessageReadArgs,

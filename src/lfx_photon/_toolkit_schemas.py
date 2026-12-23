@@ -387,7 +387,7 @@ class DeleteMessageArgs(BaseModel):
 
 
 class MarkMessageReadArgs(BaseModel):
-    message_id: str = Field(description="Inbound message ID (pho_msg_...) to mark as read.")
+    message_id: str = Field(description="Inbound message ID (pho_msg_...) whose Space to mark as read.")
     idempotency_key: str | None = Field(
         default=None,
         description="Optional idempotencyKey from an earlier ambiguous mark_message_read failure to reuse on retry.",

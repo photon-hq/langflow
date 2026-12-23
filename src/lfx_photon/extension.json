@@ -1,7 +1,7 @@
 {
   "$schema": "https://schemas.langflow.org/extension/v1.json",
   "id": "lfx-photon",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "name": "Photon",
   "description": "Send, receive, and read messages on iMessage, SMS, WhatsApp, WhatsApp Business, email, and Telegram through Photon.",
   "lfx": {
