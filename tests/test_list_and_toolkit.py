@@ -647,7 +647,7 @@ async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch:
     assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-del-1"}
     assert state.calls[-1].dumped["body"]["content"]["type"] == "message.delete"
 
-    # mark_message_read on iMessage marks the Space read for the line that received the message.
+    # mark_message_read marks the Space read for the line that received the message.
     def _received(platform: str, space_id: str, line_id: str) -> Any:
         return lambda _op, p: {
             "id": p.path.message_id,
@@ -674,19 +674,15 @@ async def test_toolkit_write_idempotency_background_and_error_hints(monkeypatch:
     assert state.calls[-1].dumped["query"] == {"actorId": "pho_usr_im"}
     assert state.calls[-1].dumped["headers"] == {"Idempotency-Key": "retry-read-1"}
 
-    # Elsewhere it sends a message.read Message that replies to the message read.
+    # WhatsApp takes the same Space read, not a message.read Message.
     state.on("projects", "get_message", _received("whatsapp", "pho_spc_wa", "pho_usr_wa"))
+    before_read = len(state.calls)
     wa_read = json.loads(await tools["mark_message_read"].ainvoke({"message_id": "pho_msg_2"}))
-    assert wa_read["id"] == "pho_msg_w1"
-    assert state.calls[-1].operation == "send_message"
+    assert (wa_read["messageId"], wa_read["spaceId"], wa_read["read"]) == ("pho_msg_2", "pho_spc_wa", True)
+    assert [c.operation for c in state.calls[before_read:]] == ["get_message", "mark_space_read"]
+    assert state.calls[-1].dumped["path"]["spaceId"] == "pho_spc_wa"
+    assert state.calls[-1].dumped["query"] == {"actorId": "pho_usr_wa"}
     assert state.calls[-1].dumped["headers"]["Idempotency-Key"] == wa_read["idempotencyKey"]
-    wa_body = state.calls[-1].dumped["body"]
-    assert (wa_body["spaceId"], wa_body["senderId"], wa_body["parentMessageId"]) == (
-        "pho_spc_wa",
-        "pho_usr_wa",
-        "pho_msg_2",
-    )
-    assert wa_body["content"] == {"type": "message.read"}
 
     # set_chat_background accepts preset or clear/none only and updates the Space, with Idempotency-Key.
     assert len(SPACE_BACKGROUND_PRESETS) == 24

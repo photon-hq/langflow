@@ -104,7 +104,7 @@ Toggle these on individually in the **Actions** panel when needed:
 | Tool | Description |
 | --- | --- |
 | `delete_message` | Delete or unsend a message (`message.delete`). Supports optional `scope`, `reason`, and `idempotency_key`. |
-| `mark_message_read` | Send a read receipt for an inbound message, as the line that received it: on iMessage Photon marks the whole `Space` read (`markSpaceRead`); elsewhere it sends a `message.read` message replying to it. Supports optional `idempotency_key`. |
+| `mark_message_read` | Mark the whole `Space` of an inbound message read (`markSpaceRead`), as the line that received it. Supports optional `idempotency_key`. |
 | `set_space_typing` | Show (`typing=True`) or hide (`typing=False`) the typing indicator in a `Space` (a `typing` message). |
 | `share_contact_profile` | Share the sending line's contact name and avatar profile with a `Space` (a `profile` message). |
 | `set_chat_background` | Set a `Space` background to one of Photon's 24 built-in presets (e.g. `skyDusk`, `auroraGreen`, `colorIce`) or clear it (`clear=True` / `preset="none"`) through `updateSpace`. Photon applies it in the background and reports the outcome as `space.updated` / `space.update.failed` webhook events. Supports optional `idempotency_key`. |
